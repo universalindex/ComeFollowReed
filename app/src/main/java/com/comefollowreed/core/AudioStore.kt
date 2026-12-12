@@ -1,5 +1,6 @@
 package com.comefollowreed.core
 
+import org.json.JSONObject
 import java.io.File
 
 /**
@@ -51,8 +52,13 @@ class AudioStore(private val root: File, val sampleRate: Int, private val engine
     private fun clipFile(weekId: String, index: Int, sid: Int = 0): File =
         File(weekDir(weekId, sid), "clip_${index.toString().padStart(4, '0')}.pcm")
 
+    /**
+     * Meta file name. The version suffix means a file written by the old
+     * hand-rolled format is simply not found (and rewritten) rather than
+     * mis-parsed.
+     */
     private fun metaFile(weekId: String, sid: Int = 0): File =
-        File(weekDir(weekId, sid), "meta.json")
+        File(weekDir(weekId, sid), "meta-v2.json")
 
     /**
      * Write one clip's PCM samples (float [-1,1] -> 16-bit LE), atomically.
@@ -86,31 +92,46 @@ class AudioStore(private val root: File, val sampleRate: Int, private val engine
 
     fun hasClip(weekId: String, index: Int, sid: Int = 0): Boolean = clipFile(weekId, index, sid).isFile
 
-    /** Save metadata after all clips for a week are rendered. */
+    /**
+     * Save metadata after all clips for a week are rendered.
+     *
+     * Written atomically for the same reason as clips: a half-written meta.json
+     * would otherwise make loadMeta return null forever for that week.
+     */
     fun saveMeta(meta: WeekMeta, sid: Int = 0) {
-        val json = buildString {
-            append("{")
-            append("\"weekId\":\"${meta.weekId}\",")
-            append("\"clipCount\":${meta.clipCount},")
-            append("\"sampleRate\":${meta.sampleRate},")
-            append("\"totalDurationMs\":${meta.totalDurationMs}")
-            append("}")
+        val json = JSONObject()
+            .put("weekId", meta.weekId)
+            .put("clipCount", meta.clipCount)
+            .put("sampleRate", meta.sampleRate)
+            .put("totalDurationMs", meta.totalDurationMs)
+            .toString()
+
+        val dest = metaFile(meta.weekId, sid)
+        val tmp = File(dest.parentFile, "${dest.name}.tmp")
+        tmp.writeText(json)
+        if (!tmp.renameTo(dest)) {
+            tmp.copyTo(dest, overwrite = true)
+            tmp.delete()
         }
-        metaFile(meta.weekId, sid).writeText(json)
     }
 
-    /** Load metadata, or null if the week hasn't been rendered. */
+    /**
+     * Load metadata, or null if the week hasn't been rendered or the file is
+     * unreadable. A corrupt meta file is treated as absent so the week re-renders
+     * instead of failing to load.
+     */
     fun loadMeta(weekId: String, sid: Int = 0): WeekMeta? {
         val file = metaFile(weekId, sid)
         if (!file.isFile) return null
-        val text = file.readText()
-        val clipCount = Regex("\"clipCount\":(\\d+)").find(text)?.groupValues?.get(1)?.toIntOrNull()
-            ?: return null
-        val sr = Regex("\"sampleRate\":(\\d+)").find(text)?.groupValues?.get(1)?.toIntOrNull()
-            ?: return null
-        val dur = Regex("\"totalDurationMs\":(\\d+)").find(text)?.groupValues?.get(1)?.toLongOrNull()
-            ?: return null
-        return WeekMeta(weekId, clipCount, sr, dur)
+        return runCatching {
+            val json = JSONObject(file.readText())
+            WeekMeta(
+                weekId = weekId,
+                clipCount = json.getInt("clipCount"),
+                sampleRate = json.getInt("sampleRate"),
+                totalDurationMs = json.getLong("totalDurationMs"),
+            )
+        }.getOrNull()
     }
 
     /** Total rendered clips for a week (0 if none). */
