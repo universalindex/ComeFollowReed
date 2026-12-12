@@ -77,7 +77,6 @@ class PlaybackController(
         // mutex, causing the new coroutine to block forever.
         val oldTrack = audioTrack
         audioTrack = null
-        generation++  // Invalidate any running playFrom loop.
         stopped = true
         playbackJob?.cancel()
         if (oldTrack != null) {
@@ -89,6 +88,9 @@ class PlaybackController(
         _totalClips.value = clips.size
         _currentIndex.value = startIndex
         stopped = false
+        // Single bump: invalidates any running playFrom loop and is the generation
+        // this call's loop checks against. There used to be a second increment
+        // above, immediately followed by this one, whose value was never read.
         val gen = ++generation
         _state.value = State.RENDERING
 
@@ -208,19 +210,15 @@ class PlaybackController(
      */
     fun seekTo(index: Int, synthesize: (String) -> FloatArray, scope: CoroutineScope) {
         if (index !in clips.indices) return
-        // start() handles cancelling the old job, releasing the track, and
-        // bumping the generation. We just need a brief settle so the old
-        // drain loop observes audioTrack === null before start() overwrites it.
-        val track = audioTrack
-        audioTrack = null
-        generation++
-        stopped = true
-        playbackJob?.cancel()
-        if (track != null) {
-            runCatching { track.stop() }
-            runCatching { track.release() }
-        }
-        Thread.sleep(50)
+        // start() already cancels the old job, releases the track, and bumps the
+        // generation, so delegating is sufficient.
+        //
+        // This used to duplicate that teardown and then Thread.sleep(50) to let
+        // the old drain loop observe audioTrack === null. The sleep ran on the
+        // caller's thread - the main dispatcher - stalling the UI on every skip,
+        // and was only papering over a race the generation counter already
+        // closes: playSamples captures the track it is draining and bails the
+        // moment audioTrack no longer === it, which start() has already nulled.
         start(clips, index, synthesize, scope)
     }
 
