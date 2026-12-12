@@ -2,6 +2,7 @@ package com.comefollowreed.core
 
 import android.media.AudioAttributes
 import android.util.Log
+import com.comefollowreed.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.runBlocking
@@ -21,9 +22,21 @@ import java.util.Locale
  */
 class MlKitTts private constructor(
     private val client: com.google.mlkit.genai.texttospeech.SpeechSynthesizer,
+    /**
+     * Resolved voice objects, keyed by voice id, captured once at construction.
+     *
+     * Looking these up per synthesis meant a `getSupportedVoices` round trip on
+     * every single clip just to resolve one name. The list does not change while
+     * the client is alive.
+     */
+    private val voicesById: Map<String, com.google.mlkit.genai.texttospeech.VoiceInfo>,
 ) : TtsEngine {
     companion object {
         private const val TAG = "MlKitTts"
+
+        /** Guards the one-shot output-format diagnostic in [logFormatSanityCheckOnce]. */
+        @Volatile
+        private var formatChecked = false
 
         /** ML Kit voice IDs and their descriptions. */
         val VOICE_NAMES = listOf(
@@ -53,8 +66,10 @@ class MlKitTts private constructor(
             val client = com.google.mlkit.genai.texttospeech.SpeechSynthesis.getClient(options)
 
             // Pass locale explicitly to avoid $default bridge binary incompat.
+            // Resolved once here; synthesizeWithVoice must not repeat this per clip.
             val voices = runBlocking { client.getSupportedVoices(Locale.US) }
             val voice = voices.find { it.name == voiceId } ?: voices.firstOrNull() ?: return null
+            val voicesById = voices.associateBy { it.name }
 
             // Check status.
             val status = runBlocking { client.checkStatus(voice) }
@@ -63,7 +78,7 @@ class MlKitTts private constructor(
             when (status.status) {
                 com.google.mlkit.genai.common.FeatureStatus.AVAILABLE -> {
                     Log.i(TAG, "ML Kit TTS available with voice: ${voice.name}")
-                    MlKitTts(client)
+                    MlKitTts(client, voicesById)
                 }
                 com.google.mlkit.genai.common.FeatureStatus.DOWNLOADABLE -> {
                     Log.i(TAG, "Voice ${voice.name} is downloadable, attempting download...")
@@ -75,7 +90,7 @@ class MlKitTts private constructor(
                     val recheck = runBlocking { client.checkStatus(voice) }
                     if (recheck.status == com.google.mlkit.genai.common.FeatureStatus.AVAILABLE) {
                         Log.i(TAG, "ML Kit TTS available after download: ${voice.name}")
-                        MlKitTts(client)
+                        MlKitTts(client, voicesById)
                     } else {
                         Log.w(TAG, "Download completed but voice still not available")
                         null
@@ -119,8 +134,8 @@ class MlKitTts private constructor(
     ): FloatArray = synthesize(text, sid, speed)
 
     private fun synthesizeWithVoice(text: String, voiceId: String): FloatArray {
-        val voices = runBlocking { client.getSupportedVoices(Locale.US) }
-        val voice = voices.find { it.name == voiceId } ?: voices.firstOrNull() ?: return FloatArray(0)
+        // Voices were resolved once in create(); no round trip per clip.
+        val voice = voicesById[voiceId] ?: voicesById.values.firstOrNull() ?: return FloatArray(0)
 
         // AudioAttributes are required by the SDK. ML Kit may auto-play audio
         // through its own AudioTrack when USAGE_MEDIA is set. Use USAGE_ASSISTANCE_SONIFICATION
@@ -134,9 +149,11 @@ class MlKitTts private constructor(
         // Use pure reflection for SpeechSynthesizerRequest to avoid $default bridge
         // binary incompat between compile-time stubs and runtime DEX in alpha SDK.
         val inputClass = Class.forName("com.google.mlkit.genai.texttospeech.SpeechSynthesizerRequest\$Input\$Text")
-        Log.w(TAG, "Input.Text constructors:")
-        for (c in inputClass.constructors) {
-            Log.w(TAG, "  ${c.parameterTypes.joinToString { it.simpleName }}")
+        if (BuildConfig.DEBUG) {
+            Log.d(TAG, "Input.Text constructors:")
+            for (c in inputClass.constructors) {
+                Log.d(TAG, "  ${c.parameterTypes.joinToString { it.simpleName }}")
+            }
         }
         val inputCtor = inputClass.constructors.firstOrNull { c ->
             c.parameterTypes.size == 2 &&
@@ -145,16 +162,20 @@ class MlKitTts private constructor(
         val inputText = inputCtor.newInstance(text, voice)
 
         val requestClass = Class.forName("com.google.mlkit.genai.texttospeech.SpeechSynthesizerRequest")
-        Log.w(TAG, "SpeechSynthesizerRequest constructors:")
-        for (c in requestClass.constructors) {
-            Log.w(TAG, "  ${c.parameterTypes.joinToString { it.simpleName }}")
+        if (BuildConfig.DEBUG) {
+            Log.d(TAG, "SpeechSynthesizerRequest constructors:")
+            for (c in requestClass.constructors) {
+                Log.d(TAG, "  ${c.parameterTypes.joinToString { it.simpleName }}")
+            }
         }
         // Runtime DEX has a 3-param ctor: (Input, AudioAttributes, QueueMode).
         // Find it by looking for the ctor with AudioAttributes as param 2.
         val requestCtor = requestClass.constructors.firstOrNull { c ->
             c.parameterTypes.any { it.name.contains("AudioAttributes") }
         } ?: requestClass.constructors.first()
-        Log.w(TAG, "Using request ctor: ${requestCtor.parameterTypes.joinToString { it.simpleName }}")
+        if (BuildConfig.DEBUG) {
+            Log.d(TAG, "Using request ctor: ${requestCtor.parameterTypes.joinToString { it.simpleName }}")
+        }
 
         // Build args based on actual ctor signature.
         val args = mutableListOf<Any?>()
@@ -171,7 +192,9 @@ class MlKitTts private constructor(
                 else -> args.add(null)
             }
         }
-        Log.w(TAG, "Request ctor args: ${args.map { it?.javaClass?.simpleName ?: "null" }}")
+        if (BuildConfig.DEBUG) {
+            Log.d(TAG, "Request ctor args: ${args.map { it?.javaClass?.simpleName ?: "null" }}")
+        }
         @Suppress("UNCHECKED_CAST")
         val request = requestCtor.newInstance(*args.toTypedArray()) as com.google.mlkit.genai.texttospeech.SpeechSynthesizerRequest
 
@@ -182,44 +205,34 @@ class MlKitTts private constructor(
                 when (response) {
                     is com.google.mlkit.genai.texttospeech.SpeechSynthesizerResponse.AudioAvailable -> {
                         chunkCount++
-                        Log.w(TAG, "AudioAvailable chunk $chunkCount: ${response.audio.size} bytes")
+                        if (BuildConfig.DEBUG) {
+                            Log.d(TAG, "AudioAvailable chunk $chunkCount: ${response.audio.size} bytes")
+                        }
                         pcmBytes.write(response.audio)
                     }
                     is com.google.mlkit.genai.texttospeech.SpeechSynthesizerResponse.StatusUpdate -> {
-                        Log.w(TAG, "StatusUpdate: ${response.status}")
+                        if (BuildConfig.DEBUG) Log.d(TAG, "StatusUpdate: ${response.status}")
                     }
                     is com.google.mlkit.genai.texttospeech.SpeechSynthesizerResponse.Error -> {
                         Log.e(TAG, "ML Kit TTS error: ${response.errorCode}")
                     }
                     else -> {
-                        Log.w(TAG, "Response: ${response.javaClass.simpleName}")
+                        if (BuildConfig.DEBUG) Log.d(TAG, "Response: ${response.javaClass.simpleName}")
                     }
                 }
             }
         }
-        Log.w(TAG, "Total: $chunkCount chunks, ${pcmBytes.size()} bytes")
+        if (BuildConfig.DEBUG) Log.d(TAG, "Total: $chunkCount chunks, ${pcmBytes.size()} bytes")
 
         val rawBytes = pcmBytes.toByteArray()
         if (rawBytes.isEmpty()) return FloatArray(0)
 
-        // ML Kit audio format is undocumented. Empirically determine it:
-        // - Text length gives rough expected duration (~150ms per character for speech)
-        // - Try interpreting as 16-bit PCM at various sample rates
-        val textLen = text.length
-        val estimatedDurationMs = textLen * 80L // ~80ms/char for natural speech
+        // 16-bit PCM at sampleRate is an ASSUMPTION, not a documented guarantee -
+        // the ML Kit GenAI TTS alpha does not publish its output format. Log a
+        // duration sanity check once per process so a wrong assumption is visible
+        // in logcat rather than showing up as chipmunked or slow audio.
+        logFormatSanityCheckOnce(rawBytes.size, text)
 
-        // Log diagnostics to help identify the format.
-        val bytes16 = rawBytes.size
-        val samples16k = bytes16 / 2
-        val samples24k = bytes16 / 2
-        val samples32float = bytes16 / 4
-        Log.w(TAG, "Format analysis: ${rawBytes.size} bytes for '$text' (${textLen} chars, ~${estimatedDurationMs}ms expected)")
-        Log.w(TAG, "  If 16-bit@16kHz: ${samples16k * 1000 / 16000}ms")
-        Log.w(TAG, "  If 16-bit@24kHz: ${samples16k * 1000 / 24000}ms")
-        Log.w(TAG, "  If 32-bit-float@24kHz: ${samples32float * 1000 / 24000}ms")
-        Log.w(TAG, "  If 32-bit-float@16kHz: ${samples32float * 1000 / 16000}ms")
-
-        // Default: assume 16-bit PCM at 24kHz (same as Kitten/sherpa-onnx).
         val sampleCount = rawBytes.size / 2
         val samples = FloatArray(sampleCount)
         for (i in 0 until sampleCount) {
@@ -234,4 +247,31 @@ class MlKitTts private constructor(
     override fun release() {
         runCatching { client.close() }
     }
+
+    /**
+     * One-shot diagnostic for the assumed output format.
+     *
+     * Natural speech runs roughly 12-18 characters per second, so a clip's byte
+     * count implies a plausible duration only within a wide band. If the implied
+     * duration at [sampleRate] is wildly outside that band, the 16-bit assumption
+     * is wrong (32-bit float would read twice as long, 8-bit four times).
+     *
+     * Logged once per process: this is a build-time verification aid, not
+     * something to spam on every clip.
+     */
+    private fun logFormatSanityCheckOnce(byteCount: Int, text: String) {
+        if (!BuildConfig.DEBUG) return
+        if (!formatChecked) {
+            formatChecked = true
+            val impliedMs = (byteCount / 2) * 1000L / sampleRate
+            val chars = text.length
+            Log.w(
+                TAG,
+                "ASSUMING 16-bit PCM @ ${sampleRate}Hz: $byteCount bytes -> ${impliedMs}ms " +
+                    "for $chars chars (~${(chars * 1000L) / 15}ms expected at 15 chars/sec). " +
+                    "If playback sounds chipmunked or drawn out, this assumption is wrong.",
+            )
+        }
+    }
+
 }

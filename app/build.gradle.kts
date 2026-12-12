@@ -29,6 +29,10 @@ android {
 
     buildTypes {
         release {
+            // Sign with debug keystore for local testing.
+            // Replace with a real keystore before publishing to Play Store.
+            signingConfig = signingConfigs.getByName("debug")
+
             optimization {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
@@ -41,6 +45,8 @@ android {
     }
     buildFeatures {
         compose = true
+        // Used to gate verbose diagnostic logging (MlKitTts) out of release builds.
+        buildConfig = true
     }
     androidResources {
         // The bundled Kokoro model is already compressed ONNX; don't let AAPT2 try to re-process it.
