@@ -46,20 +46,27 @@ class KittenTts private constructor(
             val dest = File(context.filesDir, ASSET_DIR)
             Log.i(TAG, "create: filesDir=${context.filesDir.absolutePath} dest=${dest.absolutePath}")
 
-            if (!File(dest, COPY_MARKER).exists()) {
+            val requiredAssets = listOf("model.fp16.onnx", "voices.bin", "tokens.txt", "lexicon-en-us.txt")
+
+            // The marker records "a complete, verified copy exists" - so it must be
+            // written only after the assets are confirmed present. Writing it before
+            // the sanity check meant a copy interrupted by low storage left a marker
+            // claiming success, and every later launch skipped the copy and failed
+            // the check forever, recoverable only by clearing app data.
+            if (File(dest, COPY_MARKER).exists() && requiredAssets.all { isPresentAndNonEmpty(File(dest, it)) }) {
+                Log.i(TAG, "marker found and assets verified, skipping copy")
+            } else {
                 dest.deleteRecursively()
                 copyAssetsRecursively(context.assets, ASSET_DIR, dest)
-                File(dest, COPY_MARKER).writeText("ok")
-                Log.i(TAG, "copy complete, marker written")
-            } else {
-                Log.i(TAG, "marker found, skipping copy")
-            }
 
-            // Sanity-check the copied files.
-            for (name in listOf("model.fp16.onnx", "voices.bin", "tokens.txt", "lexicon-en-us.txt")) {
-                val f = File(dest, name)
-                require(f.isFile && f.length() > 0) { "missing/empty copied asset: $f" }
-                Log.i(TAG, "asset ok: $name (${f.length()} bytes)")
+                // Verify before claiming success; a failed copy must not be marked.
+                for (name in requiredAssets) {
+                    val f = File(dest, name)
+                    require(isPresentAndNonEmpty(f)) { "missing/empty copied asset: $f" }
+                    Log.i(TAG, "asset ok: $name (${f.length()} bytes)")
+                }
+                File(dest, COPY_MARKER).writeText("ok")
+                Log.i(TAG, "copy complete and verified, marker written")
             }
 
             val config = OfflineTtsConfig(
@@ -80,6 +87,8 @@ class KittenTts private constructor(
             Log.i(TAG, "KittenTts initialized: sampleRate=${engine.sampleRate()} speakers=${engine.numSpeakers()}")
             KittenTts(engine)
         }.onFailure { Log.e(TAG, "KittenTts.create failed", it) }.getOrNull()
+
+        private fun isPresentAndNonEmpty(f: File): Boolean = f.isFile && f.length() > 0
 
         private fun copyAssetsRecursively(assetManager: android.content.res.AssetManager, assetPath: String, destDir: File) {
             destDir.mkdirs()
