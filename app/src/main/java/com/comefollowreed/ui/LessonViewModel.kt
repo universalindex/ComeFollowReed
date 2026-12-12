@@ -243,8 +243,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
                 // Check if we have a cached script for this week.
                 val cachedScript = scriptCache.get(weekKey.id, 0)
                 if (cachedScript != null) {
-                    // Deserialize clips from cache (simple format: one clip per line).
-                    val cachedClips = deserializeClips(cachedScript)
+                    val cachedClips = ClipSerializer.deserialize(cachedScript)
                     if (cachedClips.isNotEmpty()) {
                         _clips.value = cachedClips
                         _phase.value = Phase.READY
@@ -259,7 +258,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
                 _clips.value = clips
 
                 // Cache the script for next time.
-                scriptCache.put(weekKey.id, 0, serializeClips(clips))
+                ClipSerializer.serialize(clips)?.let { scriptCache.put(weekKey.id, 0, it) }
 
                 _phase.value = Phase.READY
             } catch (e: Exception) {
@@ -579,21 +578,6 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
             null
         }
     }.getOrNull()
-
-    /** Simple line-based clip serialization for disk cache. */
-    private fun serializeClips(clips: List<ScriptBuilder.Clip>): String =
-        clips.joinToString("\n") { "${it.index}|${it.isScripture}|${it.citation?.displayName ?: ""}|${it.text}" }
-
-    private fun deserializeClips(text: String): List<ScriptBuilder.Clip> =
-        text.lines().filter { it.isNotBlank() }.mapNotNull { line ->
-            val parts = line.split("|", limit = 4)
-            if (parts.size < 4) return@mapNotNull null
-            val index = parts[0].toIntOrNull() ?: return@mapNotNull null
-            val isScripture = parts[1].toBoolean()
-            val citationName = parts[2].ifEmpty { null }
-            val text = parts[3]
-            ScriptBuilder.Clip(index, text, isScripture, null)
-        }
 
     override fun onCleared() {
         super.onCleared()
