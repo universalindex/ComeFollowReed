@@ -35,6 +35,22 @@ class PrepareService : Service() {
         const val EXTRA_LESSON_TITLE = "lesson_title"
         const val EXTRA_CLIP_TEXTS = "clip_texts"   // Array<String>
         const val EXTRA_VOICE_SID = "voice_sid"
+
+        /**
+         * Notification ids are handed out from this range rather than derived
+         * from weekId.hashCode(). Progress ids start here; the stop PendingIntent
+         * id is offset far enough away that it can never land on another week's
+         * progress id.
+         */
+        private const val BASE_NOTIFICATION_ID = 1000
+        private const val STOP_ID_OFFSET = 100_000
+
+        /**
+         * Memoized weekId -> notification id, so a week keeps the same id for the
+         * life of the process and two weeks never share one.
+         */
+        private val notificationIds = java.util.concurrent.ConcurrentHashMap<String, Int>()
+        private val nextNotificationId = java.util.concurrent.atomic.AtomicInteger(0)
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -182,7 +198,23 @@ class PrepareService : Service() {
         tts = null
     }
 
-    private fun notificationIdFor(weekId: String): Int = weekId.hashCode()
+    /**
+     * Stable, collision-free notification id for a week.
+     *
+     * weekId.hashCode() was used before, which has two problems: distinct week
+     * ids can collide (one week's progress notification silently replaces
+     * another's, and cancelling one cancels both), and the stop PendingIntent
+     * used `id + 1`, which lands on whatever id the next week was assigned.
+     *
+     * Ids are handed out from a dedicated range and memoized per week for the
+     * life of the process, so a week always maps to the same id and two weeks
+     * never share one.
+     */
+    private fun notificationIdFor(weekId: String): Int =
+        notificationIds.getOrPut(weekId) { BASE_NOTIFICATION_ID + nextNotificationId.getAndIncrement() }
+
+    /** Stop PendingIntent id for a week, derived so it cannot collide with any progress id. */
+    private fun stopNotificationIdFor(weekId: String): Int = notificationIdFor(weekId) + STOP_ID_OFFSET
 
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
@@ -202,7 +234,7 @@ class PrepareService : Service() {
         )
 
         val stopIntent = PendingIntent.getService(
-            this, notificationIdFor(weekId) + 1,
+            this, stopNotificationIdFor(weekId),
             Intent(this, PrepareService::class.java).apply {
                 action = STOP_ACTION
                 putExtra(EXTRA_WEEK_ID, weekId)
