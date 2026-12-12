@@ -47,10 +47,17 @@ class PlaybackController(
     private var audioTrack: AudioTrack? = null
     private var playbackJob: Job? = null
     private val mutex = Mutex()
-    private var stopped = false
 
-    /** Monotonically increasing generation ID. Each start()/seekTo() increments it.
-     *  playFrom() captures the generation at entry and bails if it changes. */
+    /**
+     * Monotonically increasing generation ID - the single source of truth for
+     * "is this loop still current". start() and stop() increment it; playFrom()
+     * and the audio drain loop capture it and bail the moment it changes.
+     *
+     * This replaces a separate `stopped` boolean that was checked alongside it.
+     * The two overlapped completely, and the boolean was the weaker signal: it
+     * could not distinguish "stopped" from "restarted", so a fast
+     * stop-then-play could leave a stale loop reading a fresh `false`.
+     */
     @Volatile
     private var generation = 0
 
@@ -77,7 +84,6 @@ class PlaybackController(
         // mutex, causing the new coroutine to block forever.
         val oldTrack = audioTrack
         audioTrack = null
-        stopped = true
         playbackJob?.cancel()
         if (oldTrack != null) {
             runCatching { oldTrack.stop() }
@@ -87,7 +93,6 @@ class PlaybackController(
         this.clips = clips
         _totalClips.value = clips.size
         _currentIndex.value = startIndex
-        stopped = false
         // Single bump: invalidates any running playFrom loop and is the generation
         // this call's loop checks against. There used to be a second increment
         // above, immediately followed by this one, whose value was never read.
@@ -114,7 +119,7 @@ class PlaybackController(
         android.util.Log.w("PlaybackController", "playFrom: startIndex=$startIndex gen=$gen clips.size=${clips.size}")
         for (i in startIndex until clips.size) {
             // Bail if a newer seekTo/start has superseded this loop.
-            if (stopped || gen != generation) return
+            if (gen != generation) return
 
             val clip = clips[i]
             _currentIndex.value = i
@@ -165,11 +170,11 @@ class PlaybackController(
         track.setPlaybackRate(audioStore.sampleRate)
         track.play()
 
-        // Wait for the static buffer to drain (or be stopped).
-        // Guard against the track being released by a concurrent seekTo/stop:
-        // if audioTrack != this track, we've been superseded - bail out.
+        // Wait for the static buffer to drain, or until superseded.
+        // stop()/start() null audioTrack (via releaseTrack), so the identity
+        // check below is what breaks this loop - no separate stopped flag needed.
         val totalFrames = pcmBytes.size / 2
-        while (audioTrack === track && track.playbackHeadPosition < totalFrames && !stopped) {
+        while (audioTrack === track && track.playbackHeadPosition < totalFrames) {
             Thread.sleep(30)
         }
         // Let the last samples ring out before tearing down.
@@ -196,7 +201,6 @@ class PlaybackController(
 
     fun stop() {
         generation++
-        stopped = true
         playbackJob?.cancel()
         releaseTrack()
         _state.value = State.STOPPED
