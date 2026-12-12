@@ -138,10 +138,7 @@ class PlaybackController(
 
     private fun playSamples(samples: FloatArray) {
         android.util.Log.w("PlaybackController", "playSamples: ${samples.size} samples (${samples.size * 1000L / 24000}ms)")
-        // Apply a small safety gain (-3 dB) to avoid clipping when Kokoro
-        // output peaks near ±1.0; 16-bit playback has no headroom above 0 dBFS.
-        val gain = 0.7f
-        val pcmBytes = floatToPcm16(samples, gain)
+        val pcmBytes = floatToPcm16(samples)
 
         // Use MODE_STATIC for whole-clip playback: the buffer is written once
         // and the hardware drains it without underrun, which eliminates the
@@ -235,10 +232,17 @@ class PlaybackController(
         audioTrack = null
     }
 
-    private fun floatToPcm16(samples: FloatArray, gain: Float = 1.0f): ByteArray {
+    /**
+     * Float [-1,1] -> 16-bit LE PCM for AudioTrack.
+     *
+     * No gain here: clips are ducked exactly once, at write time, by
+     * [AudioStore.PLAYBACK_GAIN]. Applying gain in both places made a clip's
+     * loudness depend on whether it came from the disk cache or fresh synthesis.
+     */
+    private fun floatToPcm16(samples: FloatArray): ByteArray {
         val bytes = ByteArray(samples.size * 2)
         for (i in samples.indices) {
-            val s = (samples[i] * gain).coerceIn(-1f, 1f)
+            val s = samples[i].coerceIn(-1f, 1f)
             val v = (s * 32767f).toInt()
             bytes[i * 2] = (v and 0xFF).toByte()
             bytes[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
