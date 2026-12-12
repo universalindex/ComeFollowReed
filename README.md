@@ -7,7 +7,7 @@ An Android app that reads [Come, Follow Me](https://www.churchofjesuschrist.org/
 - **Weekly lesson playback**: Fetches the current week's Come, Follow Me lesson and converts it to an audio script
 - **Scripture expansion**: Detects scripture citations in lesson text, fetches the actual verses, and reads them aloud
 - **Deferred scripture reading**: Citations are announced inline ("Read Genesis chapter 1, verses 1 through 25.") but the verse text plays at the end of each section for a natural listening flow
-- **Multiple TTS engines**: Supports Kitten TTS (on-device ONNX), Kokoro TTS, and ML Kit TTS
+- **Multiple TTS engines**: Supports ML Kit GenAI TTS (on-device Gemini Nano) with Kitten TTS (on-device ONNX) as fallback
 - **Background playback**: Foreground service with media notification controls (play/pause/skip)
 - **Resume support**: Remembers your position across app restarts
 - **Offline scripture cache**: Fetched verses are cached locally for offline use
@@ -29,7 +29,6 @@ app/src/main/java/com/comefollowreed/
 │   ├── AudioStore.kt            # Persists rendered PCM clips to disk
 │   ├── ComeFollowMeSchedule.kt  # Maps dates to CFM week URLs
 │   ├── KittenTts.kt             # Kitten TTS engine (sherpa-onnx)
-│   ├── KokoroTts.kt             # Kokoro TTS engine (sherpa-onnx)
 │   ├── MlKitTts.kt              # Google ML Kit TTS fallback
 │   └── TtsEngine.kt             # TTS engine interface
 ├── service/
@@ -97,11 +96,12 @@ Test coverage includes:
 
 | Engine | Backend | Pros | Cons |
 |--------|---------|------|------|
+| ML Kit GenAI TTS | Google Play Services / AICore | Natural quality, ~50x faster than realtime | Requires a supported device (Pixel 8+, Galaxy S25+) |
 | Kitten TTS | sherpa-onnx (ONNX) | Fast, offline, small model | Robotic quality |
-| Kokoro TTS | sherpa-onnx (ONNX) | Higher quality, offline | Larger model, slower |
-| ML Kit TTS | Google Play Services | Natural quality | Requires Play Services, may need network |
 
-Engines are selected at runtime. Voice preferences are persisted in SharedPreferences.
+Engines are selected at runtime: ML Kit is tried first, and Kitten is the
+fallback when it is unavailable. Voice preferences are persisted in
+SharedPreferences.
 
 ## Data Flow
 
@@ -129,7 +129,7 @@ AudioStore ──► PCM files on disk (cached per voice)
 
 - Jetpack Compose (Material 3)
 - Jsoup (HTML parsing)
-- Sherpa-Onnx v1.12.1 (Kitten/Kokoro TTS via JNI)
+- Sherpa-Onnx v1.12.1 (Kitten TTS via JNI)
 - ONNX Runtime (bundled with sherpa-onnx)
 - Google ML Kit TTS (fallback)
 - Kotlin Coroutines + StateFlow
