@@ -24,6 +24,7 @@ class KittenTts private constructor(
     private val tts: OfflineTts,
 ) : TtsEngine {
     override val sampleRate: Int get() = tts.sampleRate()
+    override val cacheTag: String = "kitten"
     override val numSpeakers: Int get() = tts.numSpeakers()
 
     companion object {

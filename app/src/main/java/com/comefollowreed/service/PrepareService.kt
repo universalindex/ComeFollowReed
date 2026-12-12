@@ -40,15 +40,19 @@ class PrepareService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = mutableMapOf<String, Job>()
     private var tts: com.comefollowreed.core.TtsEngine? = null
-    private lateinit var audioStore: AudioStore
+
+    /**
+     * Created once the engine is known, so the cache key carries the real engine
+     * tag and sample rate. Constructing it in onCreate with a guessed tag would
+     * write clips into a directory that the ViewModel never reads back.
+     */
+    private var audioStore: AudioStore? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        // Engine tag will be set when TTS engine is created in handleStart.
-        audioStore = AudioStore(File(filesDir, "audio"), 24000)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -76,17 +80,19 @@ class PrepareService : Service() {
             try {
                 val engine = tts ?: withContext(Dispatchers.IO) {
                     // Try ML Kit first, fall back to Kitten.
-                    val mlKit = com.comefollowreed.core.MlKitTts.create(this@PrepareService)
-                    if (mlKit != null) {
-                        tts = mlKit
-                        // Recreate audio store with correct engine tag.
-                        audioStore = com.comefollowreed.core.AudioStore(File(filesDir, "audio"), 24000, "mlkit")
-                        mlKit
-                    } else {
-                        com.comefollowreed.core.KittenTts.create(this@PrepareService)?.also { tts = it }
-                            ?: throw IllegalStateException("No TTS engine available")
-                    }
+                    com.comefollowreed.core.MlKitTts.create(this@PrepareService)
+                        ?: com.comefollowreed.core.KittenTts.create(this@PrepareService)
+                        ?: throw IllegalStateException("No TTS engine available")
+                }.also {
+                    tts = it
+                    // Cache key comes from the engine itself, never a hardcoded guess.
+                    audioStore = AudioStore(
+                        root = File(filesDir, "audio"),
+                        sampleRate = it.sampleRate,
+                        engineTag = it.cacheTag,
+                    )
                 }
+                val store = audioStore ?: throw IllegalStateException("Audio store not initialized")
 
                 val totalClips = clipTexts.size
                 val startTime = System.currentTimeMillis()
@@ -96,9 +102,9 @@ class PrepareService : Service() {
                 for ((index, text) in clipTexts.withIndex()) {
                     if (!coroutineContext[Job]!!.isActive) break
 
-                    if (!audioStore.hasClip(weekId, index, sid)) {
+                    if (!store.hasClip(weekId, index, sid)) {
                         val pcm = engine.synthesizeFast(text, sid = sid)
-                        audioStore.writeClip(weekId, index, pcm, sid)
+                        store.writeClip(weekId, index, pcm, sid)
                         rendered++
                     } else {
                         skipped++
@@ -119,7 +125,10 @@ class PrepareService : Service() {
                 android.util.Log.i("PrepareService", "Done: $rendered rendered, $skipped skipped, ${totalClips} total, ${elapsed}ms")
 
                 if (coroutineContext[Job]!!.isActive) {
-                    audioStore.saveMeta(AudioStore.WeekMeta(weekId, clipTexts.size, 24000, 0), sid)
+                    store.saveMeta(
+                        AudioStore.WeekMeta(weekId, clipTexts.size, engine.sampleRate, 0),
+                        sid,
+                    )
                     withContext(Dispatchers.Main) {
                         val manager = getSystemService(NotificationManager::class.java)
                         manager.notify(notificationIdFor(weekId), buildDoneNotification(title, clipTexts.size))

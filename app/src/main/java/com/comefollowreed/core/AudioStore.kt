@@ -39,8 +39,14 @@ class AudioStore(private val root: File, val sampleRate: Int, private val engine
         val totalDurationMs: Long,
     )
 
+    /**
+     * Cache directory for a week+voice. The sample rate is part of the key so
+     * that changing it (or switching to an engine with a different rate) cannot
+     * replay stale clips at the wrong speed - AudioTrack would happily play
+     * 16 kHz samples as if they were 24 kHz, sounding chipmunked.
+     */
     private fun weekDir(weekId: String, sid: Int = 0): File =
-        File(root, "$weekId-${engineTag}-v$sid").apply { mkdirs() }
+        File(root, "$weekId-${engineTag}-${sampleRate}hz-v$sid").apply { mkdirs() }
 
     private fun clipFile(weekId: String, index: Int, sid: Int = 0): File =
         File(weekDir(weekId, sid), "clip_${index.toString().padStart(4, '0')}.pcm")

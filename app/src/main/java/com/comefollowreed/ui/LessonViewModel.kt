@@ -274,7 +274,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     private var playbackCollectJobs = mutableListOf<kotlinx.coroutines.Job>()
 
     fun play() {
-        val controller = getOrCreateController()
+        val controller = getOrCreateController() ?: return
         val resumeIndex = prefs.getInt(PlaybackController.PREF_RESUME_INDEX, 0)
         val savedWeek = prefs.getString(PlaybackController.PREF_RESUME_WEEK, "")
         val startIndex = if (savedWeek == _weekId.value) resumeIndex else 0
@@ -327,7 +327,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         val next = _currentIndex.value + 1
         if (next < _totalClips.value) {
             updateClipTextFor(next)
-            val controller = getOrCreateController()
+            val controller = getOrCreateController() ?: return
             controller.seekTo(next, { text -> synthesizeClip(text) }, viewModelScope)
             // Persist the new position so resume works correctly.
             prefs.edit()
@@ -342,7 +342,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         val prev = _currentIndex.value - 1
         if (prev >= 0) {
             updateClipTextFor(prev)
-            val controller = getOrCreateController()
+            val controller = getOrCreateController() ?: return
             controller.seekTo(prev, { text -> synthesizeClip(text) }, viewModelScope)
             prefs.edit()
                 .putInt(PlaybackController.PREF_RESUME_INDEX, prev)
@@ -354,7 +354,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     /** Jump to the first clip of the current section/lesson. */
     fun skipToStart() {
         updateClipTextFor(0)
-        val controller = getOrCreateController()
+        val controller = getOrCreateController() ?: return
         controller.seekTo(0, { text -> synthesizeClip(text) }, viewModelScope)
         prefs.edit()
             .putInt(PlaybackController.PREF_RESUME_INDEX, 0)
@@ -366,7 +366,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     fun skipToEnd() {
         val last = (_totalClips.value - 1).coerceAtLeast(0)
         updateClipTextFor(last)
-        val controller = getOrCreateController()
+        val controller = getOrCreateController() ?: return
         controller.seekTo(last, { text -> synthesizeClip(text) }, viewModelScope)
         prefs.edit()
             .putInt(PlaybackController.PREF_RESUME_INDEX, last)
@@ -408,7 +408,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
 
     fun seekTo(index: Int) {
         updateClipTextFor(index)
-        val controller = getOrCreateController()
+        val controller = getOrCreateController() ?: return
         controller.seekTo(index, { text -> synthesizeClip(text) }, viewModelScope)
         prefs.edit()
             .putInt(PlaybackController.PREF_RESUME_INDEX, index)
@@ -522,16 +522,29 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         prepare(_currentDate.value)
     }
 
-    private fun getOrCreateController(): PlaybackController {
-        return playbackController ?: run {
-            // Determine engine tag for cache key isolation.
-            val tag = when {
-                tts is MlKitTts -> "mlkit"
-                else -> "kitten"
-            }
-            val store = audioStore ?: AudioStore(File(context.filesDir, "audio"), 24000, tag).also { audioStore = it }
-            PlaybackController(store, _weekId.value, _voiceSid.value).also { playbackController = it }
-        }
+    /**
+     * The audio store, created lazily against whichever engine is active.
+     *
+     * Engine tag and sample rate both come from the engine itself rather than
+     * being guessed here or hardcoded - the cache key has to actually identify
+     * the audio that produced these clips.
+     */
+    private fun getOrCreateAudioStore(engine: TtsEngine): AudioStore {
+        return audioStore ?: AudioStore(
+            root = File(context.filesDir, "audio"),
+            sampleRate = engine.sampleRate,
+            engineTag = engine.cacheTag,
+        ).also { audioStore = it }
+    }
+
+    /**
+     * Null when no TTS engine could be created (neither ML Kit nor Kitten
+     * available). Callers must handle that rather than assume playback works.
+     */
+    private fun getOrCreateController(): PlaybackController? {
+        val engine = tts ?: createTtsEngine() ?: return null
+        val store = getOrCreateAudioStore(engine)
+        return PlaybackController(store, _weekId.value, _voiceSid.value).also { playbackController = it }
     }
 
     private fun synthesizeClip(text: String): FloatArray {

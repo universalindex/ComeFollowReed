@@ -10,6 +10,19 @@ interface TtsEngine {
     /** Sample rate of synthesized audio in Hz. */
     val sampleRate: Int
 
+    /**
+     * Stable identifier for this engine, used to namespace cached audio.
+     *
+     * Two engines producing audio for the same text are not interchangeable -
+     * different sample rates, timbre, and phonemization - so clips must never be
+     * shared between them. Returning a constant here means the cache key can't
+     * distinguish them and one engine will play back another's clips.
+     *
+     * Must be stable across app launches: changing it invalidates every cached
+     * clip for that engine.
+     */
+    val cacheTag: String
+
     /** Number of available voices/speakers. */
     val numSpeakers: Int
 

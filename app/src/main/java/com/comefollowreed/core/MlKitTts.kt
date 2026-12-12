@@ -90,6 +90,7 @@ class MlKitTts private constructor(
     }
 
     override val sampleRate: Int = 24000
+    override val cacheTag: String = "mlkit"
     override val numSpeakers: Int get() = VOICE_NAMES.size
     override val voiceNames: List<String> get() = VOICE_NAMES
 
