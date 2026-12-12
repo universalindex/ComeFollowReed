@@ -1,0 +1,22 @@
+*.iml
+.gradle
+/local.properties
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+.idea/
+.DS_Store
+/build
+/app/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+
+# Large binaries — run ./setup-binaries.sh to download
+app/src/main/jniLibs/**/*.so
+app/src/main/assets/kitten/model.fp16.onnx
+app/src/main/assets/kitten/voices.bin

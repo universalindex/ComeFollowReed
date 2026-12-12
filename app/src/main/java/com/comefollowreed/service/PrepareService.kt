@@ -1,0 +1,240 @@
+package com.comefollowreed.service
+
+import android.app.*
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import com.comefollowreed.MainActivity
+import com.comefollowreed.core.AudioStore
+import com.comefollowreed.core.KittenTts
+import kotlinx.coroutines.*
+import java.io.File
+
+/**
+ * Foreground service that pre-synthesizes audio clips for a Come, Follow Me week.
+ *
+ * Runs independently of the Activity lifecycle so synthesis continues even when
+ * the screen is off or the app is backgrounded. Progress is reported via a
+ * stackable notification (one per week) with a Stop action.
+ *
+ * Usage:
+ *  - Start with [START_ACTION] extras: week_id, lesson_title, clip_texts (String[]), voice_sid
+ *  - Stop a single week: send [STOP_ACTION] with week_id extra
+ *  - The service self-stops when all weeks are done or cancelled.
+ */
+class PrepareService : Service() {
+
+    companion object {
+        const val CHANNEL_ID = "cfm_prepare"
+        const val START_ACTION = "com.comefollowreed.PREPARE_START"
+        const val STOP_ACTION = "com.comefollowreed.PREPARE_STOP"
+
+        const val EXTRA_WEEK_ID = "week_id"
+        const val EXTRA_LESSON_TITLE = "lesson_title"
+        const val EXTRA_CLIP_TEXTS = "clip_texts"   // Array<String>
+        const val EXTRA_VOICE_SID = "voice_sid"
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeJobs = mutableMapOf<String, Job>()
+    private var tts: com.comefollowreed.core.TtsEngine? = null
+    private lateinit var audioStore: AudioStore
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        // Engine tag will be set when TTS engine is created in handleStart.
+        audioStore = AudioStore(File(filesDir, "audio"), 24000)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            START_ACTION -> handleStart(intent)
+            STOP_ACTION -> handleStop(intent)
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun handleStart(intent: Intent) {
+        val weekId = intent.getStringExtra(EXTRA_WEEK_ID) ?: return
+        val title = intent.getStringExtra(EXTRA_LESSON_TITLE) ?: weekId
+        val clipTexts = intent.getStringArrayExtra(EXTRA_CLIP_TEXTS) ?: return
+        val sid = intent.getIntExtra(EXTRA_VOICE_SID, 0)
+
+        // MUST call startForeground immediately - Android kills the service
+        // if this doesn't happen within ~5 seconds of startForegroundService().
+        startForeground(notificationIdFor(weekId), buildProgressNotification(title, 0, clipTexts.size, weekId))
+
+        // Cancel any existing job for this week AFTER going foreground.
+        activeJobs[weekId]?.cancel()
+
+        val job = serviceScope.launch {
+            try {
+                val engine = tts ?: withContext(Dispatchers.IO) {
+                    // Try ML Kit first, fall back to Kitten.
+                    val mlKit = com.comefollowreed.core.MlKitTts.create(this@PrepareService)
+                    if (mlKit != null) {
+                        tts = mlKit
+                        // Recreate audio store with correct engine tag.
+                        audioStore = com.comefollowreed.core.AudioStore(File(filesDir, "audio"), 24000, "mlkit")
+                        mlKit
+                    } else {
+                        com.comefollowreed.core.KittenTts.create(this@PrepareService)?.also { tts = it }
+                            ?: throw IllegalStateException("No TTS engine available")
+                    }
+                }
+
+                val totalClips = clipTexts.size
+                val startTime = System.currentTimeMillis()
+                var rendered = 0
+                var skipped = 0
+
+                for ((index, text) in clipTexts.withIndex()) {
+                    if (!coroutineContext[Job]!!.isActive) break
+
+                    if (!audioStore.hasClip(weekId, index, sid)) {
+                        val pcm = engine.synthesizeFast(text, sid = sid)
+                        audioStore.writeClip(weekId, index, pcm, sid)
+                        rendered++
+                    } else {
+                        skipped++
+                    }
+
+                    val done = index + 1
+
+                    // Update notification every few clips.
+                    if (done % 3 == 0 || done == totalClips) {
+                        withContext(Dispatchers.Main) {
+                            val manager = getSystemService(NotificationManager::class.java)
+                            manager.notify(notificationIdFor(weekId), buildProgressNotification(title, done, totalClips, weekId))
+                        }
+                    }
+                }
+
+                val elapsed = System.currentTimeMillis() - startTime
+                android.util.Log.i("PrepareService", "Done: $rendered rendered, $skipped skipped, ${totalClips} total, ${elapsed}ms")
+
+                if (coroutineContext[Job]!!.isActive) {
+                    audioStore.saveMeta(AudioStore.WeekMeta(weekId, clipTexts.size, 24000, 0), sid)
+                    withContext(Dispatchers.Main) {
+                        val manager = getSystemService(NotificationManager::class.java)
+                        manager.notify(notificationIdFor(weekId), buildDoneNotification(title, clipTexts.size))
+                        if (activeJobs.none { it.value.isActive }) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+                withContext(Dispatchers.Main) {
+                    val manager = getSystemService(NotificationManager::class.java)
+                    manager.cancel(notificationIdFor(weekId))
+                    if (activeJobs.none { it.value.isActive }) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    val manager = getSystemService(NotificationManager::class.java)
+                    manager.notify(
+                        notificationIdFor(weekId),
+                        buildErrorNotification(title, e.message ?: "Unknown error"),
+                    )
+                    if (activeJobs.none { it.value.isActive }) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    }
+                }
+            } finally {
+                activeJobs.remove(weekId)
+            }
+        }
+        activeJobs[weekId] = job
+    }
+
+    private fun handleStop(intent: Intent) {
+        val weekId = intent.getStringExtra(EXTRA_WEEK_ID) ?: return
+        activeJobs[weekId]?.cancel()
+        activeJobs.remove(weekId)
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.cancel(notificationIdFor(weekId))
+        if (activeJobs.none { it.value.isActive }) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        serviceScope.cancel()
+        tts?.release()
+        tts = null
+    }
+
+    private fun notificationIdFor(weekId: String): Int = weekId.hashCode()
+
+    private fun createNotificationChannel() {
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Audio Preparation",
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply { description = "Progress for pre-rendering lesson audio" }
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun buildProgressNotification(title: String, done: Int, total: Int, weekId: String): Notification {
+        val contentIntent = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java).apply { flags = Intent.FLAG_ACTIVITY_SINGLE_TOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val stopIntent = PendingIntent.getService(
+            this, notificationIdFor(weekId) + 1,
+            Intent(this, PrepareService::class.java).apply {
+                action = STOP_ACTION
+                putExtra(EXTRA_WEEK_ID, weekId)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle("Processing: $title")
+            .setContentText("$done / $total clips")
+            .setProgress(total, done, false)
+            .setContentIntent(contentIntent)
+            .addAction(0, "Stop", stopIntent)
+            .setOngoing(true)
+            .setSilent(true)
+            .build()
+    }
+
+    private fun buildDoneNotification(title: String, clipCount: Int): Notification {
+        val contentIntent = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java).apply { flags = Intent.FLAG_ACTIVITY_SINGLE_TOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle("Lesson audio ready")
+            .setContentText("$clipCount clips synthesized for $title. Tap to listen.")
+            .setContentIntent(contentIntent)
+            .setAutoCancel(true)
+            .build()
+    }
+
+    private fun buildErrorNotification(title: String, error: String): Notification {
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle("Audio preparation failed")
+            .setContentText("$title: $error")
+            .setAutoCancel(true)
+            .build()
+    }
+}

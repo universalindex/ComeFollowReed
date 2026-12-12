@@ -1,0 +1,254 @@
+package com.comefollowreed.core
+
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/**
+ * Drives clip-by-clip playback through an [AudioTrack], with resume support.
+ *
+ * Design:
+ *  - Clips are played sequentially from an in-memory list OR from disk (AudioStore).
+ *  - [currentIndex] is exposed as a [StateFlow] so the UI can show progress and
+ *    the resume position can be persisted across process death.
+ *  - Playback runs on a dedicated thread (AudioTrack.write is blocking).
+ *  - [pause]/[resume]/[stop] are safe to call from any thread.
+ *  - Audio is pre-rendered to disk via [AudioStore] so re-runs work offline.
+ */
+class PlaybackController(
+    private val audioStore: AudioStore,
+    private val weekId: String,
+    private val sid: Int = 0,
+) {
+    enum class State { IDLE, PLAYING, PAUSED, STOPPED, RENDERING }
+
+    private val _state = MutableStateFlow(State.IDLE)
+    val state: StateFlow<State> = _state.asStateFlow()
+
+    private val _currentIndex = MutableStateFlow(0)
+    val currentIndex: StateFlow<Int> = _currentIndex.asStateFlow()
+
+    private val _totalClips = MutableStateFlow(0)
+    val totalClips: StateFlow<Int> = _totalClips.asStateFlow()
+
+    private val _currentClipText = MutableStateFlow("")
+    val currentClipText: StateFlow<String> = _currentClipText.asStateFlow()
+
+    private var audioTrack: AudioTrack? = null
+    private var playbackJob: Job? = null
+    private val mutex = Mutex()
+    private var stopped = false
+
+    /** Monotonically increasing generation ID. Each start()/seekTo() increments it.
+     *  playFrom() captures the generation at entry and bails if it changes. */
+    @Volatile
+    private var generation = 0
+
+    /** The clips to play (text + whether they're scripture). */
+    private var clips: List<ScriptBuilder.Clip> = emptyList()
+
+    /** Callback invoked after each clip finishes playing, with the next index. */
+    var onClipFinished: ((Int) -> Unit)? = null
+
+    /**
+     * Start playback from [startIndex]. If clips haven't been rendered to disk
+     * yet, [synthesize] is called for each clip and the PCM is saved.
+     */
+    fun start(
+        clips: List<ScriptBuilder.Clip>,
+        startIndex: Int = 0,
+        synthesize: (String) -> FloatArray,
+        scope: CoroutineScope,
+    ) {
+        android.util.Log.w("PlaybackController", "start() called: startIndex=$startIndex clips=${clips.size} existingJob=${playbackJob?.isActive}")
+
+        // Cancel any existing playback job and release its audio track BEFORE
+        // starting fresh. Without this, the old coroutine may still hold the
+        // mutex, causing the new coroutine to block forever.
+        val oldTrack = audioTrack
+        audioTrack = null
+        generation++  // Invalidate any running playFrom loop.
+        stopped = true
+        playbackJob?.cancel()
+        if (oldTrack != null) {
+            runCatching { oldTrack.stop() }
+            runCatching { oldTrack.release() }
+        }
+
+        this.clips = clips
+        _totalClips.value = clips.size
+        _currentIndex.value = startIndex
+        stopped = false
+        val gen = ++generation
+        _state.value = State.RENDERING
+
+        playbackJob = scope.launch(Dispatchers.IO) {
+            mutex.withLock {
+                try {
+                    playFrom(startIndex, synthesize, gen)
+                } catch (_: InterruptedException) {
+                    // stopped
+                } finally {
+                    releaseTrack()
+                    if (_state.value != State.PAUSED) {
+                        _state.value = State.STOPPED
+                    }
+                }
+            }
+        }
+    }
+
+    private fun playFrom(startIndex: Int, synthesize: (String) -> FloatArray, gen: Int) {
+        android.util.Log.w("PlaybackController", "playFrom: startIndex=$startIndex gen=$gen clips.size=${clips.size}")
+        for (i in startIndex until clips.size) {
+            // Bail if a newer seekTo/start has superseded this loop.
+            if (stopped || gen != generation) return
+
+            val clip = clips[i]
+            _currentIndex.value = i
+            _currentClipText.value = clip.text
+
+            // Get or render the clip's audio (voice-keyed by sid).
+            val samples = audioStore.readClip(weekId, i, sid) ?: run {
+                _state.value = State.RENDERING
+                val pcm = synthesize(clip.text)
+                audioStore.writeClip(weekId, i, pcm, sid)
+                pcm
+            }
+
+            if (samples.isEmpty()) continue
+
+            _state.value = State.PLAYING
+            playSamples(samples)
+
+            onClipFinished?.invoke(i)
+        }
+        _state.value = State.STOPPED
+    }
+
+    private fun playSamples(samples: FloatArray) {
+        android.util.Log.w("PlaybackController", "playSamples: ${samples.size} samples (${samples.size * 1000L / 24000}ms)")
+        // Apply a small safety gain (-3 dB) to avoid clipping when Kokoro
+        // output peaks near ±1.0; 16-bit playback has no headroom above 0 dBFS.
+        val gain = 0.7f
+        val pcmBytes = floatToPcm16(samples, gain)
+
+        // Use MODE_STATIC for whole-clip playback: the buffer is written once
+        // and the hardware drains it without underrun, which eliminates the
+        // crackling caused by MODE_STREAM + busy-wait polling.
+        val track = AudioTrack(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build(),
+            AudioFormat.Builder()
+                .setSampleRate(audioStore.sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .build(),
+            pcmBytes.size,
+            AudioTrack.MODE_STATIC,
+            AudioManager.AUDIO_SESSION_ID_GENERATE,
+        )
+        audioTrack = track
+
+        track.write(pcmBytes, 0, pcmBytes.size)
+        track.setPlaybackRate(audioStore.sampleRate)
+        track.play()
+
+        // Wait for the static buffer to drain (or be stopped).
+        // Guard against the track being released by a concurrent seekTo/stop:
+        // if audioTrack != this track, we've been superseded - bail out.
+        val totalFrames = pcmBytes.size / 2
+        while (audioTrack === track && track.playbackHeadPosition < totalFrames && !stopped) {
+            Thread.sleep(30)
+        }
+        // Let the last samples ring out before tearing down.
+        Thread.sleep(50)
+        runCatching {
+            if (audioTrack === track) {
+                track.stop()
+                track.release()
+            }
+        }
+        if (audioTrack === track) audioTrack = null
+    }
+
+    fun pause() {
+        _state.value = State.PAUSED
+        runCatching { audioTrack?.pause() }
+    }
+
+    fun resume(scope: CoroutineScope) {
+        if (_state.value != State.PAUSED) return
+        runCatching { audioTrack?.play() }
+        _state.value = State.PLAYING
+    }
+
+    fun stop() {
+        generation++
+        stopped = true
+        playbackJob?.cancel()
+        releaseTrack()
+        _state.value = State.STOPPED
+    }
+
+    /**
+     * Jump to [index] and (re)start playback from there. This is the only
+     * correct way to skip: the playback loop runs on a coroutine holding a
+     * local `i`, so merely setting _currentIndex does nothing. We cancel the
+     * current job and relaunch from the requested index.
+     */
+    fun seekTo(index: Int, synthesize: (String) -> FloatArray, scope: CoroutineScope) {
+        if (index !in clips.indices) return
+        // start() handles cancelling the old job, releasing the track, and
+        // bumping the generation. We just need a brief settle so the old
+        // drain loop observes audioTrack === null before start() overwrites it.
+        val track = audioTrack
+        audioTrack = null
+        generation++
+        stopped = true
+        playbackJob?.cancel()
+        if (track != null) {
+            runCatching { track.stop() }
+            runCatching { track.release() }
+        }
+        Thread.sleep(50)
+        start(clips, index, synthesize, scope)
+    }
+
+    private fun releaseTrack() {
+        audioTrack?.let {
+            runCatching { it.stop() }
+            runCatching { it.release() }
+        }
+        audioTrack = null
+    }
+
+    private fun floatToPcm16(samples: FloatArray, gain: Float = 1.0f): ByteArray {
+        val bytes = ByteArray(samples.size * 2)
+        for (i in samples.indices) {
+            val s = (samples[i] * gain).coerceIn(-1f, 1f)
+            val v = (s * 32767f).toInt()
+            bytes[i * 2] = (v and 0xFF).toByte()
+            bytes[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
+        }
+        return bytes
+    }
+
+    companion object {
+        /** Persisted resume position key for SharedPreferences. */
+        const val PREF_RESUME_INDEX = "resume_clip_index"
+        const val PREF_RESUME_WEEK = "resume_week_id"
+    }
+}

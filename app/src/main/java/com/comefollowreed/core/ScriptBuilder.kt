@@ -1,0 +1,270 @@
+package com.comefollowreed.core
+
+/**
+ * Turns a [LessonExtractor.Lesson] into the ordered list of clips to speak.
+ *
+ * Rules (from the app spec):
+ *  - Lesson prose is read as-is, split at sentence boundaries so each clip is
+ *    a reasonable TTS unit (Kokoro is configured with maxNumSentences = 1).
+ *  - When a scripture citation appears mid-sentence, the sentence is SPLICED:
+ *    the text before the citation becomes one clip, the citation is announced
+ *    ("Read Isaiah chapter 7, verses 11 through 14."), the fetched verses are
+ *    read one clip per verse, then the text after the citation continues.
+ *  - A citation whose verses could not be fetched (offline, bad parse) still
+ *    gets its announcement clip so the listener knows a reference was skipped.
+ *
+ * The builder is pure: verse text arrives via the injected fetchVerses lambda,
+ * so unit tests run against fixtures with no network.
+ */
+object ScriptBuilder {
+
+    /** One speakable unit. [index] is its position in the final script. */
+    data class Clip(
+        val index: Int,
+        val text: String,
+        /** True for citation announcements and verse readings, false for lesson prose. */
+        val isScripture: Boolean,
+        /** For scripture clips: the citation display name, e.g. "Isaiah 7:11-14". */
+        val citation: Citation?,
+    )
+
+    /**
+     * Builds the clip list for [lesson].
+     *
+     * [fetchVerses] maps a citation to its verse texts in order; empty list =
+     * fetch failed or no verses matched.
+     */
+    fun build(
+        lesson: LessonExtractor.Lesson,
+        fetchVerses: (Citation) -> List<String>,
+    ): List<Clip> {
+        val clips = mutableListOf<Clip>()
+        var index = 0
+
+        fun add(text: String, isScripture: Boolean, citation: Citation? = null) {
+            val trimmed = text.trim()
+            // Discard chunks with no meaningful content (lone "?", "!", stray
+            // punctuation left over from sentence splitting).
+            if (trimmed.any { it.isLetterOrDigit() }) {
+                clips.add(Clip(index++, trimmed, isScripture, citation))
+            }
+        }
+
+        // Prose is split into sentences so each clip is a natural TTS unit and
+        // the progress bar advances per-sentence rather than per-paragraph.
+        // Parenthetical citations like "(Genesis 1:2)" or "(see D&C 101:32-34)"
+        // are stripped so TTS doesn't read them aloud.
+        fun addProse(text: String) {
+            val cleaned = stripParentheticalCitations(text)
+            for (sentence in splitSentences(cleaned)) {
+                add(sentence, isScripture = false)
+            }
+        }
+
+        // Opening: title + date range gives the listener context.
+        add(lesson.title, isScripture = false)
+
+        // Track full-chapter citations already played (across entire lesson).
+        val playedChapters = mutableSetOf<String>()
+
+        // Process each section individually. Full-chapter citations are deferred
+        // to the end of each <h3> section (not the entire <h2> group) and played
+        // once. Verse-specific citations play inline immediately.
+        for (section in lesson.sections) {
+            add(section.heading, isScripture = false)
+
+            // Introduction sections: read prose only, suppress all citation
+            // splicing and parenthetical references.
+            if (section.heading == "Introduction") {
+                addProse(stripParentheticalCitations(section.bodyText))
+                continue
+            }
+
+            // Deferred citations for this section (when toggle is on, ALL
+            // citations are deferred; otherwise only full-chapter ones).
+            val deferredCitations = mutableListOf<Citation>()
+
+            var cursor = 0
+            val body = section.bodyText
+            for (citation in CitationParser.findCitations(body)) {
+                if (citation.startIndex < cursor || citation.endIndex <= citation.startIndex) continue
+
+                addProse(body.substring(cursor, citation.startIndex))
+                cursor = citation.endIndex
+
+                val chapterKey = "${citation.path}/${citation.chapter}"
+
+                // Always defer verse text to end of section, but announce inline
+                // so the listener knows what scripture is being referenced here.
+                if (!playedChapters.contains(chapterKey)
+                    && deferredCitations.none { "${it.path}/${it.chapter}" == chapterKey }
+                ) {
+                    deferredCitations.add(citation)
+                    add(announcementFor(citation), isScripture = true, citation = citation)
+                }
+            }
+            addProse(body.substring(cursor))
+
+            // Flush deferred citations at the end of this section.
+            if (deferredCitations.isNotEmpty()) {
+                add("Reading scripture referenced in this section.", isScripture = true)
+                for (citation in deferredCitations) {
+                    val chapterKey = "${citation.path}/${citation.chapter}"
+                    add(announcementFor(citation), isScripture = true, citation = citation)
+                    for (verse in fetchVerses(citation)) {
+                        add(verse, isScripture = true, citation = citation)
+                    }
+                    playedChapters.add(chapterKey)
+                }
+            }
+        }
+
+        return clips
+    }
+
+    /**
+     * "Isaiah 7:11-14" -> "Read Isaiah chapter 7, verses 11 through 14."
+     * Whole chapter -> "Read Isaiah chapter 7."
+     * Single verse  -> "Read Isaiah chapter 7, verse 11."
+     *
+     * The book name is everything before the chapter number. displayName looks
+     * like "Isaiah 7:11-14" or "1 Nephi 3:11" - we strip from the last space
+     * that is followed by a digit, so "1 Nephi" keeps its leading numeral.
+     */
+    fun announcementFor(citation: Citation): String {
+        val display = citation.displayName
+        // Find the last space that is followed (anywhere later) by a digit.
+        // This handles "1 Nephi 3:11" (keep "1 Nephi") vs "Isaiah 7:11" (keep "Isaiah").
+        var bookEnd = -1
+        for (i in display.indices) {
+            if (display[i] == ' ' && display.indexOfNextDigit(i + 1) >= 0) {
+                bookEnd = i
+            }
+        }
+        val book = if (bookEnd > 0) display.substring(0, bookEnd).trim() else display.trim()
+        val chapter = citation.chapter
+        val verses = citation.verses
+        return when {
+            verses == null -> "Read $book chapter $chapter."
+            verses.contains(',') -> "Read $book chapter $chapter, verses $verses."
+            verses.contains('-') || verses.contains('\u2013') -> {
+                val parts = verses.split('-', '\u2013')
+                val first = parts.getOrNull(0)?.trim()
+                val last = parts.getOrNull(1)?.trim()
+                if (first != null && last != null) {
+                    "Read $book chapter $chapter, verses $first through $last."
+                } else {
+                    "Read $book chapter $chapter, verse $verses."
+                }
+            }
+            else -> "Read $book chapter $chapter, verse $verses."
+        }
+    }
+
+    /** Returns the index of the first digit at or after [from], or -1. */
+    private fun String.indexOfNextDigit(from: Int): Int {
+        for (i in from until length) {
+            if (this[i].isDigit()) return i
+        }
+        return -1
+    }
+
+    /**
+     * Strips parenthetical scripture citations from prose so TTS doesn't read them.
+     * Handles patterns like:
+     *   - "(Genesis 1:2)"
+     *   - "(see Genesis 1:26)"
+     *   - "(D&C 101:32–34)"
+     *   - "(Psalm 119:105, 140)"
+     *   - "(see also 1 Corinthians 11:11; The Family: A Proclamation...)"
+     * Also strips standalone "Book Chapter:Verse" references that appear in
+     * parenthetical context after a quote.
+     */
+    fun stripParentheticalCitations(text: String): String {
+        // Remove parenthetical groups that contain scripture-like references.
+        // A parenthetical is considered a citation if it contains a book name
+        // followed by a digit (chapter number).
+        val result = StringBuilder()
+        var i = 0
+        while (i < text.length) {
+            if (text[i] == '(') {
+                // Find the matching closing paren.
+                var depth = 1
+                var j = i + 1
+                while (j < text.length && depth > 0) {
+                    if (text[j] == '(') depth++
+                    if (text[j] == ')') depth--
+                    j++
+                }
+                // If no closing paren found, treat the rest as non-citation.
+                if (depth > 0) {
+                    result.append(text[i])
+                    i++
+                    continue
+                }
+                val inner = text.substring(i + 1, j - 1)
+                // Check if this looks like a scripture citation.
+                if (looksLikeScriptureCitation(inner)) {
+                    // Skip the entire parenthetical, but keep surrounding punctuation clean.
+                    // If there's a space before the paren and the next char is punctuation or
+                    // end, don't leave a dangling space.
+                    if (result.isNotEmpty() && result.last() == ' ') {
+                        result.deleteCharAt(result.length - 1)
+                    }
+                    i = j
+                    continue
+                } else {
+                    // Not a citation — keep it.
+                    result.append(text, i, j)
+                    i = j
+                    continue
+                }
+            }
+            result.append(text[i])
+            i++
+        }
+        return result.toString().replace(Regex("  +"), " ").trim()
+    }
+
+    /** Returns true if [text] looks like a scripture citation or reference list. */
+    private fun looksLikeScriptureCitation(text: String): Boolean {
+        val trimmed = text.trim()
+        // Must contain at least one digit (chapter/verse numbers).
+        if (!trimmed.any { it.isDigit() }) return false
+        // Remove common prefixes like "see", "see also", "e.g.", "cf."
+        val stripped = trimmed.replace(Regex("^(see also|see|cf\\.|e\\.g\\.)\\s*"), "")
+        // Check if any known book name appears followed by a digit.
+        // Use a simplified check: look for capitalized word(s) followed by space + digit.
+        return Regex("[A-Z][a-z]+\\s+\\d").containsMatchIn(stripped)
+            || Regex("[A-Z]&[A-Z]\\s+\\d").containsMatchIn(stripped) // D&C
+            || Regex("^(?:Old |New )?Testament").containsMatchIn(stripped)
+    }
+
+    /**
+     * Splits prose into sentence-sized clips. Kokoro handles one sentence well;
+     * long paragraphs are split at . ! ? boundaries (keeping the punctuation).
+     */
+    fun splitSentences(text: String): List<String> {
+        val sentences = mutableListOf<String>()
+        val sb = StringBuilder()
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            sb.append(c)
+            if (c == '.' || c == '!' || c == '?') {
+                // Look ahead: sentence ends at punctuation followed by whitespace
+                // or end-of-string, but NOT in abbreviations like "v." or decimals.
+                val next = text.getOrNull(i + 1)
+                if (next == null || next.isWhitespace()) {
+                    val sentence = sb.toString().trim()
+                    if (sentence.isNotEmpty()) sentences.add(sentence)
+                    sb.clear()
+                }
+            }
+            i++
+        }
+        val tail = sb.toString().trim()
+        if (tail.isNotEmpty()) sentences.add(tail)
+        return sentences
+    }
+}
