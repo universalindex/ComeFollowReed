@@ -127,8 +127,21 @@ class PlaybackController(
 
     private fun playFrom(startIndex: Int, synthesize: (String) -> FloatArray, gen: Int) {
         android.util.Log.w("PlaybackController", "playFrom: startIndex=$startIndex gen=$gen clips.size=${clips.size}")
-        for (i in startIndex until clips.size) {
+
+        // Explicit index rather than `for (i in ...)`: a pause that arrives during
+        // synthesis has to re-run the current clip once playback resumes, which a
+        // for-loop variable cannot express.
+        var i = startIndex
+        while (i < clips.size) {
             // Bail if a newer seekTo/start has superseded this loop.
+            if (gen != generation) return
+
+            // Wait rather than starting the next clip while paused. Without this,
+            // pausing near the end of a clip let the loop run on and set PLAYING
+            // again, snapping the UI back to the pause button.
+            while (_state.value == State.PAUSED && gen == generation) {
+                Thread.sleep(PAUSE_POLL_MS)
+            }
             if (gen != generation) return
 
             val clip = clips[i]
@@ -142,12 +155,25 @@ class PlaybackController(
                 pcm
             }
 
-            if (samples.isEmpty()) continue
+            // A pause requested while this clip was synthesizing lands here. Do
+            // not advance: the top of the loop waits for resume and then plays
+            // this same clip. The second pass is cheap because the PCM was just
+            // written to cache.
+            if (_state.value == State.PAUSED) {
+                Thread.sleep(PAUSE_POLL_MS)
+                continue
+            }
+
+            if (samples.isEmpty()) {
+                i++
+                continue
+            }
 
             _state.value = State.PLAYING
             playSamples(samples)
 
             onClipFinished?.invoke(i)
+            i++
         }
         _state.value = State.STOPPED
     }
@@ -182,8 +208,18 @@ class PlaybackController(
         // Wait for the static buffer to drain, or until superseded.
         // stop()/start() null audioTrack (via releaseTrack), so the identity
         // check below is what breaks this loop - no separate stopped flag needed.
+        //
+        // While paused the head position stops advancing, so this loop must not
+        // treat that as "drained": it used to spin out the full frame count and
+        // fall through to the next clip, which set state back to PLAYING and
+        // overwrote PAUSED. That made the pause button look dead - audio stopped
+        // for a moment, then playback carried on and the button flipped back.
         val totalFrames = pcmBytes.size / 2
         while (audioTrack === track && track.playbackHeadPosition < totalFrames) {
+            if (_state.value == State.PAUSED) {
+                Thread.sleep(PAUSE_POLL_MS)
+                continue
+            }
             Thread.sleep(30)
         }
         // Let the last samples ring out before tearing down.
@@ -262,6 +298,9 @@ class PlaybackController(
     }
 
     companion object {
+        /** How often to re-check the paused flag while the track is not advancing. */
+        private const val PAUSE_POLL_MS = 100L
+
         /**
          * Per-week resume positions, keyed as "resume_week_<weekId>".
          *
