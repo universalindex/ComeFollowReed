@@ -20,6 +20,19 @@ import com.comefollowreed.R
  * Uses the framework [MediaSession] + [Notification.MediaStyle] so Android
  * renders it as a true media control. Does NOT own the audio —
  * PlaybackController still drives AudioTrack from the ViewModel's scope.
+ *
+ * Command routing is single-channel. Transport commands arrive either via
+ * [MediaSession.Callback] (lock screen, headset, Android Auto) or via a
+ * notification action, and both funnel into [commands]. The service never
+ * sends an intent back to itself to change state.
+ *
+ * It used to do exactly that: ACTION_PAUSE set isPlaying=false, then called
+ * listener.onPlaybackPause(), which called ViewModel.pause(). Since the
+ * ViewModel no longer forwarded the action back (to break that loop), the two
+ * channels drifted apart and the notification could show a different state
+ * than the player. There were also two content-update paths - ACTION_START
+ * re-sent per clip, re-acquiring the wake lock every time, and an
+ * updatePlaybackInfo() method with no callers at all.
  */
 class PlaybackService : android.app.Service() {
 
@@ -27,25 +40,61 @@ class PlaybackService : android.app.Service() {
         const val CHANNEL_ID = "cfm_playback"
         const val NOTIFICATION_ID = 1
 
+        /**
+         * Start foreground playback with the current clip's content.
+         *
+         * This is the only action that carries state. Transport commands
+         * (play/pause/skip/stop) go through [MediaSession] and [commands], never
+         * through intents - see the class KDoc for why.
+         */
         const val ACTION_START = "com.comefollowreed.PLAYBACK_START"
         const val ACTION_STOP = "com.comefollowreed.PLAYBACK_STOP"
-        const val ACTION_PAUSE = "com.comefollowreed.PLAYBACK_PAUSE"
-        const val ACTION_RESUME = "com.comefollowreed.PLAYBACK_RESUME"
-        const val ACTION_SKIP_NEXT = "com.comefollowreed.PLAYBACK_SKIP_NEXT"
-        const val ACTION_SKIP_PREV = "com.comefollowreed.PLAYBACK_SKIP_PREV"
 
         const val EXTRA_CLIP_TEXT = "clip_text"
         const val EXTRA_CITATION = "citation"
         const val EXTRA_IS_PLAYING = "is_playing"
 
-        /** Singleton listener set by the ViewModel so the service can call back. */
-        var listener: PlaybackListener? = null
+        /**
+         * Notification transport actions. Unlike the old ACTION_PAUSE/ACTION_RESUME
+         * pair, these carry no state and the handler never mutates isPlaying -
+         * it forwards to the ViewModel, which reports the new state back through
+         * updatePlaybackInfo().
+         */
+        const val ACTION_COMMAND = "com.comefollowreed.PLAYBACK_COMMAND"
+        const val EXTRA_COMMAND = "command"
+        const val CMD_PLAY_PAUSE = "play_pause"
+        const val CMD_SKIP_NEXT = "skip_next"
+        const val CMD_SKIP_PREV = "skip_prev"
+
+        /**
+         * Single command channel from the UI/notification back into the player.
+         *
+         * Replaces a static `var listener` that held an Activity-scoped
+         * ViewModel for the life of the process. MediaSession.Callback and the
+         * notification actions both funnel here, so there is exactly one path
+         * and no way for the service to hold a stale or leaked ViewModel.
+         *
+         * Set by the ViewModel while playback is active, cleared in onCleared().
+         */
+        @Volatile
+        var commands: PlaybackCommands? = null
+
+        /**
+         * The live service instance, or null when it is not running.
+         *
+         * Lets the ViewModel push content updates without going through an
+         * Intent. Unlike the old static `listener`, this is an application
+         * service rather than an Activity-scoped object, and it is nulled in
+         * onDestroy so it can never outlive the service it points at.
+         */
+        @Volatile
+        var instance: PlaybackService? = null
     }
 
-    interface PlaybackListener {
-        fun onPlaybackPause()
-        fun onPlaybackResume()
-        fun onPlaybackStop()
+    /** Transport commands. Implemented by the ViewModel, invoked by the service. */
+    interface PlaybackCommands {
+        fun onPlayPause()
+        fun onStop()
         fun onSkipNext()
         fun onSkipPrevious()
     }
@@ -54,6 +103,15 @@ class PlaybackService : android.app.Service() {
     private var currentClipText: String = ""
     private var currentCitation: String? = null
     private var isPlaying: Boolean = false
+
+    /**
+     * True once startForeground() has been called. Notification updates are
+     * skipped until then so a state change arriving before the service is
+     * foregrounded does not throw or post a notification with no foreground
+     * service behind it.
+     */
+    private var isForeground: Boolean = false
+
     private var mediaSession: MediaSession? = null
 
     override fun onBind(intent: Intent?) = null
@@ -62,16 +120,19 @@ class PlaybackService : android.app.Service() {
         super.onCreate()
         createNotificationChannel()
         createMediaSession()
+        instance = this
     }
 
     private fun createMediaSession() {
         mediaSession = MediaSession(this, "ComeFollowReedPlayback").apply {
             setCallback(object : MediaSession.Callback() {
-                override fun onPlay() { listener?.onPlaybackResume() }
-                override fun onPause() { listener?.onPlaybackPause() }
-                override fun onSkipToNext() { listener?.onSkipNext() }
-                override fun onSkipToPrevious() { listener?.onSkipPrevious() }
-                override fun onStop() { listener?.onPlaybackStop() }
+                // Play/Pause is one toggle here, matching the notification action,
+                // so the two entry points cannot disagree about what was pressed.
+                override fun onPlay() { commands?.onPlayPause() }
+                override fun onPause() { commands?.onPlayPause() }
+                override fun onSkipToNext() { commands?.onSkipNext() }
+                override fun onSkipToPrevious() { commands?.onSkipPrevious() }
+                override fun onStop() { commands?.onStop() }
             })
             isActive = true
         }
@@ -83,32 +144,45 @@ class PlaybackService : android.app.Service() {
                 currentClipText = intent.getStringExtra(EXTRA_CLIP_TEXT) ?: ""
                 currentCitation = intent.getStringExtra(EXTRA_CITATION)
                 isPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, true)
-                acquireWakeLock()
+                if (isPlaying) acquireWakeLock() else releaseWakeLock()
                 updateMediaSessionState()
                 startForeground(NOTIFICATION_ID, buildNotification())
+                isForeground = true
             }
-            ACTION_PAUSE -> {
-                isPlaying = false
-                updateMediaSessionState()
-                updateNotification()
-                listener?.onPlaybackPause()
+            ACTION_COMMAND -> {
+                // Forward only. The ViewModel owns playback state and reports the
+                // result back via updatePlaybackInfo(), which rebuilds this
+                // notification - so the button label always matches the player.
+                when (intent.getStringExtra(EXTRA_COMMAND)) {
+                    CMD_PLAY_PAUSE -> commands?.onPlayPause()
+                    CMD_SKIP_NEXT -> commands?.onSkipNext()
+                    CMD_SKIP_PREV -> commands?.onSkipPrevious()
+                }
             }
-            ACTION_RESUME -> {
-                isPlaying = true
-                updateMediaSessionState()
-                updateNotification()
-                listener?.onPlaybackResume()
-            }
-            ACTION_SKIP_NEXT -> listener?.onSkipNext()
-            ACTION_SKIP_PREV -> listener?.onSkipPrevious()
             ACTION_STOP -> {
                 releaseWakeLock()
                 mediaSession?.isActive = false
+                isForeground = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
         }
         return START_NOT_STICKY
+    }
+
+    /**
+     * Refresh notification content and state. Called by the ViewModel whenever
+     * the clip, citation, or playing state changes - this is the single content
+     * path, replacing both the per-clip ACTION_START re-send and the unused
+     * updatePlaybackInfo() method.
+     */
+    fun updatePlaybackInfo(clipText: String, citation: String?, playing: Boolean) {
+        currentClipText = clipText
+        currentCitation = citation
+        isPlaying = playing
+        if (isPlaying) acquireWakeLock() else releaseWakeLock()
+        updateMediaSessionState()
+        if (isForeground) updateNotification()
     }
 
     private fun updateMediaSessionState() {
@@ -126,16 +200,6 @@ class PlaybackService : android.app.Service() {
                 )
                 .build()
         )
-    }
-
-    /** Update the notification content (called by ViewModel when clip changes). */
-    fun updatePlaybackInfo(clipText: String, citation: String?, playing: Boolean) {
-        currentClipText = clipText
-        currentCitation = citation
-        isPlaying = playing
-        if (isPlaying) acquireWakeLock() else releaseWakeLock()
-        updateMediaSessionState()
-        updateNotification()
     }
 
     private fun updateNotification() {
@@ -160,6 +224,8 @@ class PlaybackService : android.app.Service() {
         releaseWakeLock()
         mediaSession?.release()
         mediaSession = null
+        isForeground = false
+        if (instance === this) instance = null
     }
 
     private fun createNotificationChannel() {
@@ -200,36 +266,29 @@ class PlaybackService : android.app.Service() {
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setColor(getColor(R.color.purple_500))
 
-        // Previous
+        // Transport controls. Each action is a PendingIntent back into this
+        // service, but the handler forwards to [commands] and does NOT mutate
+        // isPlaying itself - the ViewModel owns the state and reports back via
+        // updatePlaybackInfo(), which rebuilds the notification. That is what
+        // keeps the button and the player from disagreeing.
         builder.addAction(
             Notification.Action.Builder(
                 null, "Previous",
-                servicePendingIntent(ACTION_SKIP_PREV, 1),
+                commandPendingIntent(CMD_SKIP_PREV, 1),
             ).build()
         )
 
-        // Play/Pause toggle
-        if (isPlaying) {
-            builder.addAction(
-                Notification.Action.Builder(
-                    null, "Pause",
-                    servicePendingIntent(ACTION_PAUSE, 2),
-                ).build()
-            )
-        } else {
-            builder.addAction(
-                Notification.Action.Builder(
-                    null, "Play",
-                    servicePendingIntent(ACTION_RESUME, 3),
-                ).build()
-            )
-        }
+        builder.addAction(
+            Notification.Action.Builder(
+                null, if (isPlaying) "Pause" else "Play",
+                commandPendingIntent(CMD_PLAY_PAUSE, 2),
+            ).build()
+        )
 
-        // Next
         builder.addAction(
             Notification.Action.Builder(
                 null, "Next",
-                servicePendingIntent(ACTION_SKIP_NEXT, 4),
+                commandPendingIntent(CMD_SKIP_NEXT, 3),
             ).build()
         )
 
@@ -243,11 +302,13 @@ class PlaybackService : android.app.Service() {
         return builder.build()
     }
 
-    private fun servicePendingIntent(action: String, requestCode: Int): PendingIntent {
-        return PendingIntent.getService(
+    private fun commandPendingIntent(command: String, requestCode: Int): PendingIntent =
+        PendingIntent.getService(
             this, requestCode,
-            Intent(this, PlaybackService::class.java).apply { this.action = action },
+            Intent(this, PlaybackService::class.java).apply {
+                action = ACTION_COMMAND
+                putExtra(EXTRA_COMMAND, command)
+            },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-    }
 }

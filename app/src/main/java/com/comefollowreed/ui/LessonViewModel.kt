@@ -190,7 +190,6 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         playbackController?.stop()
         playbackController = null
         // Stop the old playback service to prevent notification jitter.
-        com.comefollowreed.service.PlaybackService.listener = null
         sendPlaybackServiceAction(com.comefollowreed.service.PlaybackService.ACTION_STOP)
         _clips.value = emptyList()
         _lessonTitle.value = ""
@@ -292,6 +291,20 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         playbackCollectJobs.add(viewModelScope.launch { controller.totalClips.collect { _totalClips.value = it } })
         playbackCollectJobs.add(viewModelScope.launch { controller.currentClipText.collect { _currentClipText.value = it } })
 
+        // Push clip/state changes to the notification. This replaces re-sending
+        // ACTION_START per clip, which re-acquired the wake lock on every clip
+        // boundary and rebuilt the notification from stale intent extras.
+        //
+        // A plain combine of the three flows would fire once per upstream change
+        // with two of the three stale; snapshotFlow reads all three together and
+        // conflates, so a clip change that also flips state posts one update.
+        playbackCollectJobs.add(viewModelScope.launch {
+            androidx.compose.runtime.snapshotFlow {
+                Triple(_currentClipText.value, _currentCitation.value, _playbackState.value)
+            }
+            .collect { syncPlaybackNotification() }
+        })
+
         controller.start(
             clips = _clips.value,
             startIndex = startIndex,
@@ -299,23 +312,14 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
             scope = viewModelScope,
         )
 
-        // Save resume position and update notification whenever a clip finishes.
+        // Persist resume position whenever a clip finishes. The notification is
+        // updated by the collector above, not from here - doing it here re-sent
+        // ACTION_START per clip and re-acquired the wake lock every time.
         controller.onClipFinished = { index ->
             prefs.edit()
                 .putInt(PlaybackController.PREF_RESUME_INDEX, index + 1)
                 .putString(PlaybackController.PREF_RESUME_WEEK, _weekId.value)
                 .apply()
-            // Update the media notification with the next clip's info.
-            val nextClip = _clips.value.getOrNull(index + 1)
-            if (nextClip != null) {
-                val updateIntent = android.content.Intent(context, com.comefollowreed.service.PlaybackService::class.java).apply {
-                    action = com.comefollowreed.service.PlaybackService.ACTION_START
-                    putExtra(com.comefollowreed.service.PlaybackService.EXTRA_CLIP_TEXT, nextClip.text)
-                    putExtra(com.comefollowreed.service.PlaybackService.EXTRA_CITATION, nextClip.citation?.displayName)
-                    putExtra(com.comefollowreed.service.PlaybackService.EXTRA_IS_PLAYING, true)
-                }
-                context.startService(updateIntent)
-            }
         }
 
         startPlaybackService()
@@ -418,9 +422,6 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     // --- Playback Service integration ---
 
     private fun startPlaybackService() {
-        // Clear old listener first to prevent feedback loops from previous week.
-        com.comefollowreed.service.PlaybackService.listener = null
-
         val intent = android.content.Intent(context, com.comefollowreed.service.PlaybackService::class.java).apply {
             action = com.comefollowreed.service.PlaybackService.ACTION_START
             putExtra(com.comefollowreed.service.PlaybackService.EXTRA_CLIP_TEXT, _currentClipText.value)
@@ -428,28 +429,34 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
             putExtra(com.comefollowreed.service.PlaybackService.EXTRA_IS_PLAYING, true)
         }
         context.startForegroundService(intent)
-        // Register as listener so notification actions call back into ViewModel.
-        com.comefollowreed.service.PlaybackService.listener = object : com.comefollowreed.service.PlaybackService.PlaybackListener {
-            override fun onPlaybackPause() { pause() }
-            override fun onPlaybackResume() { resume() }
-            override fun onPlaybackStop() { stop() }
+        // Register the command channel so notification actions call back into
+        // this ViewModel. Cleared in onCleared() so the service can never hold a
+        // dead ViewModel across activity recreation.
+        com.comefollowreed.service.PlaybackService.commands = object : com.comefollowreed.service.PlaybackService.PlaybackCommands {
+            override fun onPlayPause() {
+                if (_playbackState.value == PlaybackController.State.PAUSED) resume() else pause()
+            }
+            override fun onStop() { stop() }
             override fun onSkipNext() { skipNext() }
             override fun onSkipPrevious() { skipPrevious() }
         }
     }
 
-    private fun updatePlaybackServiceNotification() {
-        // Update notification content without re-triggering startForeground.
-        // Send a lightweight update via the service's updatePlaybackInfo method.
-        // Since we can't call the service directly, send ACTION_START with current state.
-        // The service's ACTION_START handler will update the notification in place.
-        val intent = android.content.Intent(context, com.comefollowreed.service.PlaybackService::class.java).apply {
-            action = com.comefollowreed.service.PlaybackService.ACTION_START
-            putExtra(com.comefollowreed.service.PlaybackService.EXTRA_CLIP_TEXT, _currentClipText.value)
-            putExtra(com.comefollowreed.service.PlaybackService.EXTRA_CITATION, _currentCitation.value)
-            putExtra(com.comefollowreed.service.PlaybackService.EXTRA_IS_PLAYING, _playbackState.value == PlaybackController.State.PLAYING)
-        }
-        context.startService(intent)
+    /**
+     * Push the current clip/state to the notification.
+     *
+     * Bound to the ViewModel's state flows rather than re-sent per clip, so the
+     * wake lock is acquired once when playback starts instead of on every clip
+     * boundary.
+     */
+    private fun syncPlaybackNotification() {
+        // No instance yet: ACTION_START carries the current state when the
+        // service is started, so there is nothing to push.
+        com.comefollowreed.service.PlaybackService.instance?.updatePlaybackInfo(
+            clipText = _currentClipText.value,
+            citation = _currentCitation.value,
+            playing = _playbackState.value == PlaybackController.State.PLAYING,
+        )
     }
 
     private fun sendPlaybackServiceAction(action: String) {
@@ -580,6 +587,9 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     }.getOrNull()
 
     override fun onCleared() {
+        // Detach the command channel first: the service must never hold a
+        // reference to a cleared ViewModel and invoke playback on it.
+        com.comefollowreed.service.PlaybackService.commands = null
         super.onCleared()
         tts?.release()
         tts = null
