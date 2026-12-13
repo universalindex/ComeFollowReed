@@ -246,7 +246,7 @@ class PlaybackController(
      * Float [-1,1] -> 16-bit LE PCM for AudioTrack.
      *
      * No gain here: clips are ducked exactly once, at write time, by
-     * [AudioStore.PLAYBACK_GAIN]. Applying gain in both places made a clip's
+     * [PcmCodec.PLAYBACK_GAIN]. Applying gain in both places made a clip's
      * loudness depend on whether it came from the disk cache or fresh synthesis.
      */
     private fun floatToPcm16(samples: FloatArray): ByteArray {

@@ -21,16 +21,11 @@ import java.io.File
 class AudioStore(private val root: File, val sampleRate: Int, private val engineTag: String = "kitten") {
 
     companion object {
-        /**
-         * Playback gain, applied exactly once - at write time.
-         *
-         * Kokoro/Kitten output can peak near ±1.0 and 16-bit playback has no
-         * headroom above 0 dBFS, so clips are ducked ~3 dB before they hit disk.
-         * Applying the gain here rather than at playback is what keeps a clip
-         * sounding the same whether it was just synthesized in memory or read
-         * back from the cache on a later launch.
-         */
-        const val PLAYBACK_GAIN = 0.7f
+        // PLAYBACK_GAIN moved to PcmCodec alongside the conversion math it
+        // belongs to. Kept here as a deprecated alias so any external reference
+        // keeps compiling during the transition.
+        @Deprecated("Use PcmCodec.PLAYBACK_GAIN", ReplaceWith("PcmCodec.PLAYBACK_GAIN"))
+        const val PLAYBACK_GAIN = PcmCodec.PLAYBACK_GAIN
     }
 
     data class WeekMeta(
@@ -72,7 +67,7 @@ class AudioStore(private val root: File, val sampleRate: Int, private val engine
         val dest = clipFile(weekId, index, sid)
         val tmp = File(dest.parentFile, "${dest.name}.tmp")
 
-        tmp.writeBytes(floatToPcm16Bytes(samples))
+        tmp.writeBytes(PcmCodec.floatToPcm16Bytes(samples))
 
         if (!tmp.renameTo(dest)) {
             // renameTo can fail (cross-device, some filesystems). Fall back to a
@@ -87,7 +82,7 @@ class AudioStore(private val root: File, val sampleRate: Int, private val engine
         val file = clipFile(weekId, index, sid)
         if (!file.isFile) return null
         val bytes = file.readBytes()
-        return pcm16BytesToFloat(bytes)
+        return PcmCodec.pcm16BytesToFloat(bytes)
     }
 
     fun hasClip(weekId: String, index: Int, sid: Int = 0): Boolean = clipFile(weekId, index, sid).isFile
@@ -150,33 +145,6 @@ class AudioStore(private val root: File, val sampleRate: Int, private val engine
         root.listFiles()?.forEach { it.deleteRecursively() }
     }
 
-    /**
-     * Convert float [-1,1] to 16-bit little-endian PCM bytes, applying [PLAYBACK_GAIN].
-     *
-     * The gain is baked in here and nowhere else, so a clip sounds identical
-     * whether it was just synthesized or read back from cache.
-     */
-    private fun floatToPcm16Bytes(samples: FloatArray): ByteArray {
-        val bytes = ByteArray(samples.size * 2)
-        for (i in samples.indices) {
-            val s = (samples[i] * PLAYBACK_GAIN).coerceIn(-1f, 1f)
-            val v = (s * 32767f).toInt()
-            bytes[i * 2] = (v and 0xFF).toByte()
-            bytes[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
-        }
-        return bytes
-    }
-
-    /** Convert 16-bit little-endian PCM bytes back to float [-1,1]. */
-    private fun pcm16BytesToFloat(bytes: ByteArray): FloatArray {
-        val count = bytes.size / 2
-        val samples = FloatArray(count)
-        for (i in 0 until count) {
-            val lo = bytes[i * 2].toInt() and 0xFF
-            val hi = bytes[i * 2 + 1].toInt()
-            val v = (hi shl 8) or lo
-            samples[i] = v / 32767f
-        }
-        return samples
-    }
+    // The conversion math and PLAYBACK_GAIN live in PcmCodec so they can be
+    // unit-tested without Android. AudioStore only owns the file layout.
 }
