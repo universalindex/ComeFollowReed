@@ -83,7 +83,16 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     private val _currentClip = MutableStateFlow(CurrentClip.EMPTY)
     val currentClip: StateFlow<CurrentClip> = _currentClip.asStateFlow()
 
-    private var playbackController: PlaybackController? = null
+    /**
+     * The controller currently driving playback, or null.
+     *
+     * Set only by play() and seekTo(), which are the two paths that actually
+     * start a loop, and cleared by stop(). pause()/resume()/stop() read this, so
+     * it must name the controller that is really playing - previously it was
+     * written by getOrCreateController() and immediately overwritten by every
+     * subsequent seek, leaving these methods pointing at a superseded instance.
+     */
+    private var activeController: PlaybackController? = null
 
     private var tts: TtsEngine? = null
     private var kittenTts: KittenTts? = null  // Keep reference for release()
@@ -116,8 +125,8 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         _voiceSid.value = sid
         prefs.edit().putInt("voice_sid", sid).apply()
         // Stop any current playback and recreate controller with new voice.
-        playbackController?.stop()
-        playbackController = null
+        activeController?.stop()
+        activeController = null
         // Reset playback state.
         _totalClips.value = 0
         _currentClip.value = CurrentClip.EMPTY
@@ -205,8 +214,8 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Clear all playback/script state when switching weeks. */
     private fun resetForNewWeek() {
-        playbackController?.stop()
-        playbackController = null
+        activeController?.stop()
+        activeController = null
         // Stop the old playback service to prevent notification jitter.
         sendPlaybackServiceAction(com.comefollowreed.service.PlaybackService.ACTION_STOP)
         _clips.value = emptyList()
@@ -289,7 +298,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     private var playbackCollectJobs = mutableListOf<kotlinx.coroutines.Job>()
 
     fun play() {
-        val controller = getOrCreateController() ?: return
+        val controller = createController() ?: return
         val resumeIndex = prefs.getInt(PlaybackController.PREF_RESUME_INDEX, 0)
         val savedWeek = prefs.getString(PlaybackController.PREF_RESUME_WEEK, "")
         val startIndex = if (savedWeek == _weekId.value) resumeIndex else 0
@@ -331,6 +340,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
             .collect { syncPlaybackNotification() }
         })
 
+        activeController = controller
         controller.start(
             clips = _clips.value,
             startIndex = startIndex,
@@ -351,57 +361,17 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         startPlaybackService()
     }
 
-    /** Skip to the next clip. Updates the displayed text and playback position. */
-    fun skipNext() {
-        val next = _currentClip.value.index + 1
-        if (next < _totalClips.value) {
-            updateClipTextFor(next)
-            val controller = getOrCreateController() ?: return
-            controller.seekTo(next, { text -> synthesizeClip(text) }, viewModelScope)
-            // Persist the new position so resume works correctly.
-            prefs.edit()
-                .putInt(PlaybackController.PREF_RESUME_INDEX, next)
-                .putString(PlaybackController.PREF_RESUME_WEEK, _weekId.value)
-                .apply()
-        }
-    }
+    /** Skip to the next clip. */
+    fun skipNext() = seekTo(_currentClip.value.index + 1)
 
-    /** Skip to the previous clip. Updates the displayed text and playback position. */
-    fun skipPrevious() {
-        val prev = _currentClip.value.index - 1
-        if (prev >= 0) {
-            updateClipTextFor(prev)
-            val controller = getOrCreateController() ?: return
-            controller.seekTo(prev, { text -> synthesizeClip(text) }, viewModelScope)
-            prefs.edit()
-                .putInt(PlaybackController.PREF_RESUME_INDEX, prev)
-                .putString(PlaybackController.PREF_RESUME_WEEK, _weekId.value)
-                .apply()
-        }
-    }
+    /** Skip to the previous clip. */
+    fun skipPrevious() = seekTo(_currentClip.value.index - 1)
 
     /** Jump to the first clip of the current section/lesson. */
-    fun skipToStart() {
-        updateClipTextFor(0)
-        val controller = getOrCreateController() ?: return
-        controller.seekTo(0, { text -> synthesizeClip(text) }, viewModelScope)
-        prefs.edit()
-            .putInt(PlaybackController.PREF_RESUME_INDEX, 0)
-            .putString(PlaybackController.PREF_RESUME_WEEK, _weekId.value)
-            .apply()
-    }
+    fun skipToStart() = seekTo(0)
 
     /** Jump to the last clip of the current section/lesson. */
-    fun skipToEnd() {
-        val last = (_totalClips.value - 1).coerceAtLeast(0)
-        updateClipTextFor(last)
-        val controller = getOrCreateController() ?: return
-        controller.seekTo(last, { text -> synthesizeClip(text) }, viewModelScope)
-        prefs.edit()
-            .putInt(PlaybackController.PREF_RESUME_INDEX, last)
-            .putString(PlaybackController.PREF_RESUME_WEEK, _weekId.value)
-            .apply()
-    }
+    fun skipToEnd() = seekTo(_totalClips.value - 1)
 
     /**
      * Optimistically show [index] when seeking, so the UI reflects the new
@@ -420,27 +390,32 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun pause() {
-        playbackController?.pause()
-        // Don't send ACTION_PAUSE to the service — that would trigger the
-        // listener callback which calls pause() again, causing a feedback loop.
-        // The notification is updated separately via updatePlaybackServiceNotification().
+        activeController?.pause()
     }
 
     fun resume() {
-        playbackController?.resume(viewModelScope)
-        // Don't send ACTION_RESUME to the service — same feedback loop risk.
+        activeController?.resume(viewModelScope)
     }
 
     fun stop() {
-        playbackController?.stop()
+        activeController?.stop()
+        activeController = null
         _playbackState.value = PlaybackController.State.STOPPED
         _phase.value = Phase.READY
         sendPlaybackServiceAction(com.comefollowreed.service.PlaybackService.ACTION_STOP)
     }
 
+    /**
+     * Move playback to [index], the single seek path.
+     *
+     * Out-of-range requests are ignored rather than clamped, so a skip past the
+     * end of the lesson is a no-op instead of jumping somewhere unexpected.
+     */
     fun seekTo(index: Int) {
+        if (index !in 0 until _totalClips.value) return
         updateClipTextFor(index)
-        val controller = getOrCreateController() ?: return
+        val controller = createController() ?: return
+        activeController = controller
         controller.seekTo(index, { text -> synthesizeClip(text) }, viewModelScope)
         prefs.edit()
             .putInt(PlaybackController.PREF_RESUME_INDEX, index)
@@ -548,8 +523,8 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     /** Delete all cached audio for all weeks and all voices. */
     fun clearAllAudio() {
         audioStore?.clearAll()
-        playbackController?.stop()
-        playbackController = null
+        activeController?.stop()
+        activeController = null
         _totalClips.value = 0
         _currentClip.value = CurrentClip.EMPTY
         _playbackState.value = PlaybackController.State.IDLE
@@ -572,13 +547,22 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * Build a controller for the current week and voice.
+     *
+     * Always constructs a fresh instance. This used to be getOrCreateController()
+     * and cached the result in a `playbackController` field, but every caller
+     * immediately discarded that cache: the five seek paths built one, threw it
+     * away, and left the field pointing at a controller whose playback loop had
+     * been superseded. Meanwhile pause()/resume()/stop() read the field, so they
+     * could act on a controller that was never the one playing.
+     *
      * Null when no TTS engine could be created (neither ML Kit nor Kitten
      * available). Callers must handle that rather than assume playback works.
      */
-    private fun getOrCreateController(): PlaybackController? {
+    private fun createController(): PlaybackController? {
         val engine = tts ?: createTtsEngine() ?: return null
         val store = getOrCreateAudioStore(engine)
-        return PlaybackController(store, _weekId.value, _voiceSid.value).also { playbackController = it }
+        return PlaybackController(store, _weekId.value, _voiceSid.value)
     }
 
     private fun synthesizeClip(text: String): FloatArray {
