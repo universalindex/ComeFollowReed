@@ -18,6 +18,20 @@ import org.junit.Test
  */
 class CitationParserTest {
 
+    private fun citation(
+        displayName: String = "Isaiah",
+        path: String = "ot/isa",
+        chapter: Int = 7,
+        verses: String? = "11-14",
+    ) = Citation(
+        displayName = displayName,
+        path = path,
+        chapter = chapter,
+        verses = verses,
+        startIndex = 0,
+        endIndex = 0,
+    )
+
     // --- Basic single citation ---
 
     @Test
@@ -160,6 +174,46 @@ class CitationParserTest {
         assertEquals("pgp/a-of-f", c.path)
         assertEquals(1, c.chapter)
         assertEquals("1,4", c.verses)
+    }
+
+    // --- fullReference ---
+
+    @Test
+    fun `fullReference includes chapter and verse range`() {
+        val c = citation(displayName = "Isaiah", chapter = 7, verses = "11-14")
+        assertEquals("Isaiah 7:11-14", c.fullReference)
+    }
+
+    @Test
+    fun `fullReference omits verses for a whole chapter`() {
+        val c = citation(displayName = "Isaiah", chapter = 4, verses = null)
+        assertEquals("Isaiah 4", c.fullReference)
+    }
+
+    @Test
+    fun `fullReference normalizes spaces in a comma separated verse list`() {
+        val c = citation(displayName = "Isaiah", chapter = 1, verses = "16-19,25-27")
+        assertEquals("Isaiah 1:16-19, 25-27", c.fullReference)
+    }
+
+    @Test
+    fun `fullReference keeps the leading numeral on a Book of Mormon name`() {
+        val c = citation(displayName = "1 Nephi", path = "bofm/1-ne", chapter = 3, verses = "11-12")
+        assertEquals("1 Nephi 3:11-12", c.fullReference)
+    }
+
+    @Test
+    fun `fullReference drops a blank verse spec`() {
+        val c = citation(displayName = "Isaiah", chapter = 4, verses = "")
+        assertEquals("Isaiah 4", c.fullReference)
+    }
+
+    @Test
+    fun `fullReference differs from the bare book name`() {
+        // The bug this fixes: displaying displayName alone showed just "Isaiah".
+        val c = CitationParser.findCitations("Consider Isaiah 7:11-14 this week.").single()
+        assertEquals("Isaiah", c.displayName)
+        assertEquals("Isaiah 7:11-14", c.fullReference)
     }
 
     // --- Negative cases ---

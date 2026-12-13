@@ -262,8 +262,20 @@ class PlaybackController(
     }
 
     companion object {
-        /** Persisted resume position key for SharedPreferences. */
-        const val PREF_RESUME_INDEX = "resume_clip_index"
-        const val PREF_RESUME_WEEK = "resume_week_id"
+        /**
+         * Per-week resume positions, keyed as "resume_week_<weekId>".
+         *
+         * A single shared slot could only remember the last lesson touched, so
+         * navigating away and back always restarted at clip 0. A per-week key
+         * lets you leave a lesson mid-way, read another, and return to exactly
+         * where you stopped.
+         *
+         * Replaced the old PREF_RESUME_INDEX / PREF_RESUME_WEEK pair. Any
+         * position saved under those keys is simply ignored and re-learned on
+         * the next play, which is an acceptable cost for dropping the code.
+         */
+        private const val PREF_RESUME_PREFIX = "resume_week_"
+
+        fun resumeKeyFor(weekId: String): String = PREF_RESUME_PREFIX + weekId
     }
 }

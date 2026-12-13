@@ -22,7 +22,11 @@ package com.comefollowreed.core
  * the cited number is actually the VERSE).
  */
 data class Citation(
-    val displayName: String,   // e.g. "1 Nephi", as it actually appeared in the text
+    /**
+     * The BOOK NAME only, as it appeared in the text - "Isaiah", "1 Nephi".
+     * Does NOT include chapter or verses; use [fullReference] for display.
+     */
+    val displayName: String,
     val path: String,          // e.g. "bofm/1-ne"
     val chapter: Int,          // Articles of Faith: always 1
     val verses: String?,       // raw spec e.g. "11-14" or "3,7"; null = whole chapter, read in full
@@ -31,6 +35,28 @@ data class Citation(
     /** Character offset just past the end of this citation. */
     val endIndex: Int,
 ) {
+    /**
+     * The full reference as a reader would write it: "Isaiah 7:11-14",
+     * "Isaiah 4" for a whole chapter, "1 Nephi 3:11-12".
+     *
+     * displayName holds only the book name, so anything showing a citation to
+     * the user has to build the reference from chapter and verses. This is that
+     * formatting, in one place, so the notification and the clip subtitle agree.
+     */
+    val fullReference: String
+        get() = buildString {
+            append(displayName.trim())
+            append(' ')
+            append(chapter)
+            val spec = verses
+            if (!spec.isNullOrBlank()) {
+                append(':')
+                // Normalize spaces around commas so "16-19, 25-27" reads as one
+                // reference rather than a list of fragments.
+                append(spec.split(",").joinToString(", ") { it.trim() })
+            }
+        }
+
     /** Expands "11-14" / "3,7" / "3,7-9" into the actual verse numbers. Null = whole chapter. */
     fun expandedVerses(): List<Int>? {
         val spec = verses ?: return null

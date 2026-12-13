@@ -211,7 +211,20 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         prepare(newDate)
     }
 
-    /** Clear all playback/script state when switching weeks. */
+    /**
+     * Clear playback/script state when switching weeks.
+     *
+     * Deliberately does NOT touch the saved resume positions: those are stored
+     * per week, so leaving a lesson mid-way and coming back returns you to the
+     * same clip. This used to delete a single shared resume slot, which meant
+     * navigating away always lost the position and navigating back restarted at
+     * clip 0.
+     *
+     * Playback state is reset to IDLE rather than left as-is: the previous
+     * lesson's controller is gone here, and leaving _playbackState at PLAYING
+     * made the UI show a Pause button whose pause() call hit a null controller
+     * and did nothing.
+     */
     private fun resetForNewWeek() {
         activeController?.stop()
         activeController = null
@@ -223,11 +236,6 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         _currentClip.value = CurrentClip.EMPTY
         _playbackState.value = PlaybackController.State.IDLE
         _error.value = null
-        // Clear the saved resume position so the new week starts at clip 0.
-        prefs.edit()
-            .remove(PlaybackController.PREF_RESUME_INDEX)
-            .remove(PlaybackController.PREF_RESUME_WEEK)
-            .apply()
     }
 
     /**
@@ -269,8 +277,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
                 if (cachedScript != null) {
                     val cachedClips = ClipSerializer.deserialize(cachedScript)
                     if (cachedClips.isNotEmpty()) {
-                        _clips.value = cachedClips
-                        _phase.value = Phase.READY
+                        publishClips(cachedClips)
                         return@launch
                     }
                 }
@@ -279,17 +286,62 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
                     lesson = lesson,
                     fetchVerses = { citation -> fetchVerses(citation, chapterCache) },
                 )
-                _clips.value = clips
 
                 // Cache the script for next time.
                 ClipSerializer.serialize(clips)?.let { scriptCache.put(weekKey.id, 0, it) }
 
-                _phase.value = Phase.READY
+                publishClips(clips)
             } catch (e: Exception) {
                 _error.value = e.message ?: "Unknown error"
                 _phase.value = Phase.ERROR
             }
         }
+    }
+
+    /**
+     * Publish a freshly built or cached clip list as the current lesson.
+     *
+     * Both prepare() exits go through here so the clip count can never be left
+     * stale. It used to be that only _clips was assigned, while _totalClips was
+     * repopulated solely by the controller's collector once playback started -
+     * so a newly switched-to lesson showed "No clips loaded" until you pressed
+     * play, and seekTo() rejected every index because its bounds check read the
+     * stale zero.
+     *
+     * Also resets playback state, since the previous lesson's controller is gone
+     * and leaving _playbackState at PLAYING left the UI showing a Pause button
+     * that called pause() on a null controller.
+     */
+    private fun publishClips(clips: List<ScriptBuilder.Clip>) {
+        _clips.value = clips
+        _totalClips.value = clips.size
+        val first = clips.firstOrNull()
+        _currentClip.value = if (first != null) {
+            CurrentClip(index = first.index, text = first.text, citation = first.citation?.fullReference)
+        } else {
+            CurrentClip.EMPTY
+        }
+        _playbackState.value = PlaybackController.State.IDLE
+        _phase.value = Phase.READY
+    }
+
+    /**
+     * The clip this lesson should resume from, or 0.
+     *
+     * Keyed per week, so switching to another lesson and back returns you to
+     * where you left off rather than to clip 0. Falls back to 0 for a lesson
+     * that has never been played.
+     */
+    private fun savedResumeIndex(): Int {
+        val key = PlaybackController.resumeKeyFor(_weekId.value)
+        return prefs.getInt(key, 0).coerceIn(0, (_totalClips.value - 1).coerceAtLeast(0))
+    }
+
+    /** Remember where playback stopped for the current lesson. */
+    private fun saveResumeIndex(index: Int) {
+        prefs.edit()
+            .putInt(PlaybackController.resumeKeyFor(_weekId.value), index)
+            .apply()
     }
 
     /** Start playback from the saved resume position (or beginning). */
@@ -298,9 +350,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
 
     fun play() {
         val controller = createController() ?: return
-        val resumeIndex = prefs.getInt(PlaybackController.PREF_RESUME_INDEX, 0)
-        val savedWeek = prefs.getString(PlaybackController.PREF_RESUME_WEEK, "")
-        val startIndex = if (savedWeek == _weekId.value) resumeIndex else 0
+        val startIndex = savedResumeIndex()
 
         // Cancel previous collectors to avoid duplicate/nested updates.
         playbackCollectJobs.forEach { it.cancel() }
@@ -319,7 +369,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
                 _currentClip.value = CurrentClip(
                     index = idx,
                     text = clip?.text ?: "",
-                    citation = clip?.citation?.displayName,
+                    citation = clip?.citation?.fullReference,
                 )
             }
         })
@@ -351,10 +401,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         // updated by the collector above, not from here - doing it here re-sent
         // ACTION_START per clip and re-acquired the wake lock every time.
         controller.onClipFinished = { index ->
-            prefs.edit()
-                .putInt(PlaybackController.PREF_RESUME_INDEX, index + 1)
-                .putString(PlaybackController.PREF_RESUME_WEEK, _weekId.value)
-                .apply()
+            saveResumeIndex(index + 1)
         }
 
         startPlaybackService()
@@ -384,7 +431,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         _currentClip.value = CurrentClip(
             index = index,
             text = clip.text,
-            citation = clip.citation?.displayName,
+            citation = clip.citation?.fullReference,
         )
     }
 
@@ -397,6 +444,10 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun stop() {
+        // Remember where we stopped, so pressing play again restarts this clip
+        // rather than the first one. The old code cleared nothing but also
+        // saved nothing, so a stopped lesson always restarted at clip 0.
+        saveResumeIndex(_currentClip.value.index)
         activeController?.stop()
         activeController = null
         _playbackState.value = PlaybackController.State.STOPPED
@@ -416,10 +467,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         val controller = createController() ?: return
         activeController = controller
         controller.seekTo(index, { text -> synthesizeClip(text) }, viewModelScope)
-        prefs.edit()
-            .putInt(PlaybackController.PREF_RESUME_INDEX, index)
-            .putString(PlaybackController.PREF_RESUME_WEEK, _weekId.value)
-            .apply()
+        saveResumeIndex(index)
     }
 
     // --- Playback Service integration ---
