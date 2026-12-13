@@ -104,13 +104,49 @@ class MlKitTts private constructor(
         }.onFailure { Log.e(TAG, "MlKitTts.create failed", it) }.getOrNull()
     }
 
+    /**
+     * Supported voice IDs in picker order. Computed once - the map is fixed for
+     * the life of the client, so there is no point re-sorting on every access.
+     */
+    private val availableVoiceIds: List<String> by lazy {
+        val known = VOICE_NAMES.filter { voicesById.containsKey(it) }
+        val extra = voicesById.keys.filterNot { VOICE_NAMES.contains(it) }.sorted()
+        known + extra
+    }
+
+    override val numSpeakers: Int get() = availableVoiceIds.size
+
+    /**
+     * Display names for the picker, one per [availableVoiceIds] entry.
+     *
+     * Falls back to the raw ID for a voice the description table does not know,
+     * so a device-reported voice still appears rather than being dropped.
+     */
+    private val voiceDisplayNames: List<String> by lazy {
+        availableVoiceIds.map { VOICE_DESCRIPTIONS[it] ?: it }
+    }
+
     override val sampleRate: Int = 24000
     override val cacheTag: String = "mlkit"
-    override val numSpeakers: Int get() = VOICE_NAMES.size
-    override val voiceNames: List<String> get() = VOICE_NAMES
+
+    /**
+     * The voices this device actually supports, in a stable order.
+     *
+     * This is derived from what the SDK reported at construction rather than
+     * from [VOICE_NAMES]. The picker used to offer a hardcoded list, and any ID
+     * in it that the device does not have fell through to
+     * `voicesById.values.firstOrNull()` during synthesis - so every missing
+     * voice silently played the same first available one, and the selector
+     * appeared to do nothing.
+     *
+     * Known IDs sort first and keep their canonical order; anything the device
+     * reports that is not in the table follows, so a newer voice still shows up.
+     */
+    override val voiceNames: List<String>
+        get() = voiceDisplayNames
 
     override fun voiceName(sid: Int): String {
-        val id = VOICE_NAMES.getOrNull(sid) ?: return "Voice $sid"
+        val id = availableVoiceIds.getOrNull(sid) ?: return "Voice $sid"
         return VOICE_DESCRIPTIONS[id] ?: id
     }
 
@@ -123,7 +159,11 @@ class MlKitTts private constructor(
         sid: Int,
         speed: Float,
     ): FloatArray {
-        val voiceId = VOICE_NAMES.getOrNull(sid) ?: VOICE_NAMES.first()
+        // Index against the voices this device actually has. Falling back to a
+        // different voice here is what made the picker look broken: the UI would
+        // show "star13" while star13 was unavailable and the first voice played
+        // instead, with nothing on screen to explain it.
+        val voiceId = availableVoiceIds.getOrNull(sid) ?: return FloatArray(0)
         return synthesizeWithVoice(text, voiceId)
     }
 
@@ -135,7 +175,15 @@ class MlKitTts private constructor(
 
     private fun synthesizeWithVoice(text: String, voiceId: String): FloatArray {
         // Voices were resolved once in create(); no round trip per clip.
-        val voice = voicesById[voiceId] ?: voicesById.values.firstOrNull() ?: return FloatArray(0)
+        //
+        // No fallback to a different voice: callers resolve voiceId against
+        // availableVoiceIds, so a miss here means the list and the map disagree,
+        // which is a bug worth seeing rather than papering over by substituting
+        // another voice.
+        val voice = voicesById[voiceId] ?: run {
+            Log.w(TAG, "No voice registered for '$voiceId'; have ${voicesById.keys}")
+            return FloatArray(0)
+        }
 
         // AudioAttributes are required by the SDK. ML Kit may auto-play audio
         // through its own AudioTrack when USAGE_MEDIA is set. Use USAGE_ASSISTANCE_SONIFICATION

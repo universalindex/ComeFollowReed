@@ -41,8 +41,17 @@ class AudioStore(private val root: File, val sampleRate: Int, private val engine
      * replay stale clips at the wrong speed - AudioTrack would happily play
      * 16 kHz samples as if they were 24 kHz, sounding chipmunked.
      */
+    /**
+     * Bumped when the meaning of [sid] changes, so clips cached under the old
+     * numbering are not replayed as if they were the new voice's.
+     *
+     * v2: MlKitTts used to index sid against a hardcoded 8-voice list and fall
+     * back to the first available voice on a miss, so a given sid could name one
+     * voice in the UI and play another. sid is now an index into the voices the
+     * device actually reports, which is not the same numbering.
+     */
     private fun weekDir(weekId: String, sid: Int = 0): File =
-        File(root, "$weekId-${engineTag}-${sampleRate}hz-v$sid").apply { mkdirs() }
+        File(root, "$weekId-${engineTag}-${sampleRate}hz-v$sid-s2").apply { mkdirs() }
 
     private fun clipFile(weekId: String, index: Int, sid: Int = 0): File =
         File(weekDir(weekId, sid), "clip_${index.toString().padStart(4, '0')}.pcm")
