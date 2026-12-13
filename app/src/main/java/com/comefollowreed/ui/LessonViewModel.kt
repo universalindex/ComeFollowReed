@@ -11,7 +11,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
 import java.io.File
 import java.net.HttpURLConnection
@@ -116,9 +115,8 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     private val _voices = MutableStateFlow<List<String>>(emptyList())
     val voices: StateFlow<List<String>> = _voices.asStateFlow()
 
-    init {
-        // TTS engine is created lazily on first prepare() call.
-    }
+    // The TTS engine is created lazily on the first prepare() or play() call,
+    // so there is nothing to initialize here.
 
     /** Change the synthesis voice. Audio is voice-keyed so no cache clear needed. */
     fun setVoice(sid: Int) {
