@@ -127,9 +127,12 @@ object ScriptBuilder {
      * Whole chapter -> "Read Isaiah chapter 7."
      * Single verse  -> "Read Isaiah chapter 7, verse 11."
      *
-     * The book name is everything before the chapter number. displayName looks
-     * like "Isaiah 7:11-14" or "1 Nephi 3:11" - we strip from the last space
-     * that is followed by a digit, so "1 Nephi" keeps its leading numeral.
+     * The book name is everything before the chapter number. displayName holds
+     * only the book name as it appeared in the text - "Isaiah", or "1 Nephi"
+     * with its leading numeral - NOT the full "Isaiah 7:11-14". The chapter and
+     * verses come from Citation.chapter / Citation.verses, so stripping from the
+     * last space followed by a digit is a no-op for a bare book name but keeps
+     * "1 Nephi" intact if a fuller form is ever passed in.
      */
     fun announcementFor(citation: Citation): String {
         val display = citation.displayName
