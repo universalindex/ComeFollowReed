@@ -55,8 +55,9 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     private val _clips = MutableStateFlow<List<ScriptBuilder.Clip>>(emptyList())
     val clips: StateFlow<List<ScriptBuilder.Clip>> = _clips.asStateFlow()
 
+    // Internal only: nothing observes the current week from the UI, so there is
+    // no public StateFlow for it. Every reader is inside this class.
     private val _weekId = MutableStateFlow("")
-    val weekId: StateFlow<String> = _weekId.asStateFlow()
 
     private val _lessonTitle = MutableStateFlow("")
     val lessonTitle: StateFlow<String> = _lessonTitle.asStateFlow()
