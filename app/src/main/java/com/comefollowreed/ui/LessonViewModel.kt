@@ -218,7 +218,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         activeController?.stop()
         activeController = null
         // Stop the old playback service to prevent notification jitter.
-        sendPlaybackServiceAction(com.comefollowreed.service.PlaybackService.ACTION_STOP)
+        stopPlaybackService()
         _clips.value = emptyList()
         _lessonTitle.value = ""
         _totalClips.value = 0
@@ -403,7 +403,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         activeController = null
         _playbackState.value = PlaybackController.State.STOPPED
         _phase.value = Phase.READY
-        sendPlaybackServiceAction(com.comefollowreed.service.PlaybackService.ACTION_STOP)
+        stopPlaybackService()
     }
 
     /**
@@ -465,9 +465,17 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    private fun sendPlaybackServiceAction(action: String) {
+    /**
+     * Tear down the foreground playback service.
+     *
+     * Takes no action parameter: both callers stop the service, and the
+     * notification no longer has any state-mutating actions to send (those go
+     * through PlaybackService.commands now). A parameter that is always the
+     * same value just invites a caller to pass something the service ignores.
+     */
+    private fun stopPlaybackService() {
         val intent = android.content.Intent(context, com.comefollowreed.service.PlaybackService::class.java).apply {
-            this.action = action
+            action = com.comefollowreed.service.PlaybackService.ACTION_STOP
         }
         context.startService(intent)
     }
