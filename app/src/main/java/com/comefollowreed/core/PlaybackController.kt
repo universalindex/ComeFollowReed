@@ -64,6 +64,14 @@ class PlaybackController(
     /** The clips to play (text + whether they're scripture). */
     private var clips: List<ScriptBuilder.Clip> = emptyList()
 
+    /**
+     * The clip at [index], or null if out of range.
+     *
+     * Lets observers resolve index -> clip from the same list the playback loop
+     * is using, instead of keeping a second copy that can fall out of sync.
+     */
+    fun clipsAt(index: Int): ScriptBuilder.Clip? = clips.getOrNull(index)
+
     /** Callback invoked after each clip finishes playing, with the next index. */
     var onClipFinished: ((Int) -> Unit)? = null
 

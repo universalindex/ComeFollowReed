@@ -84,16 +84,19 @@ private fun MainScreen(viewModel: LessonViewModel = viewModel()) {
     val lessonTitle by viewModel.lessonTitle.collectAsState()
 
     val playbackState by viewModel.playbackState.collectAsState()
-    val currentIndex by viewModel.currentIndex.collectAsState()
     val totalClips by viewModel.totalClips.collectAsState()
-    val currentClipText by viewModel.currentClipText.collectAsState()
+    // Index, text, and citation arrive as one value so the UI can never render a
+    // new position against the previous clip's text.
+    val currentClip by viewModel.currentClip.collectAsState()
+    val currentIndex = currentClip.index
+    val currentClipText = currentClip.text
+    val currentCitation = currentClip.citation
 
     val voiceSid by viewModel.voiceSid.collectAsState()
     val voices by viewModel.voices.collectAsState()
 
     val isPreparingAll by viewModel.isPreparingAll.collectAsState()
     val prepareProgress by viewModel.prepareProgress.collectAsState()
-    val currentCitation by viewModel.currentCitation.collectAsState()
 
     // Whether the "Audio Options" section (voice + prepare) is expanded.
     var optionsExpanded by remember { mutableStateOf(false) }

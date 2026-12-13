@@ -28,6 +28,24 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
 
     enum class Phase { IDLE, FETCHING, EXTRACTING, BUILDING, SYNTHESIZING, READY, PLAYING, ERROR }
 
+    /**
+     * The clip currently shown in the UI, as one immutable value.
+     *
+     * [citation] is the display name (e.g. "Isaiah 7:11-14") or null for prose.
+     * The source-text offsets on [Citation] are not carried here: they index
+     * into the lesson source and nothing downstream reads them back.
+     */
+    data class CurrentClip(
+        val index: Int,
+        val text: String,
+        val citation: String?,
+    ) {
+        companion object {
+            /** Nothing playing yet. */
+            val EMPTY = CurrentClip(index = 0, text = "", citation = null)
+        }
+    }
+
     private val _phase = MutableStateFlow(Phase.IDLE)
     val phase: StateFlow<Phase> = _phase.asStateFlow()
 
@@ -50,18 +68,20 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     private val _playbackState = MutableStateFlow(PlaybackController.State.IDLE)
     val playbackState: StateFlow<PlaybackController.State> = _playbackState.asStateFlow()
 
-    private val _currentIndex = MutableStateFlow(0)
-    val currentIndex: StateFlow<Int> = _currentIndex.asStateFlow()
-
     private val _totalClips = MutableStateFlow(0)
     val totalClips: StateFlow<Int> = _totalClips.asStateFlow()
 
-    private val _currentClipText = MutableStateFlow("")
-    val currentClipText: StateFlow<String> = _currentClipText.asStateFlow()
-
-    /** Citation display name for the current clip (e.g. "Isaiah 7:11-14"), or null for prose. */
-    private val _currentCitation = MutableStateFlow<String?>(null)
-    val currentCitation: StateFlow<String?> = _currentCitation.asStateFlow()
+    /**
+     * The clip the UI is showing, as one value.
+     *
+     * This was three separate StateFlows (index, text, citation) updated in
+     * three different places, which meant the UI could observe a legal but
+     * meaningless combination - a new index with the previous clip's text, or a
+     * citation from a clip that is no longer current. One immutable value makes
+     * those intermediate states unrepresentable.
+     */
+    private val _currentClip = MutableStateFlow(CurrentClip.EMPTY)
+    val currentClip: StateFlow<CurrentClip> = _currentClip.asStateFlow()
 
     private var playbackController: PlaybackController? = null
 
@@ -100,9 +120,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         playbackController = null
         // Reset playback state.
         _totalClips.value = 0
-        _currentIndex.value = 0
-        _currentClipText.value = ""
-        _currentCitation.value = null
+        _currentClip.value = CurrentClip.EMPTY
         _playbackState.value = PlaybackController.State.IDLE
         // Re-prepare so clips are available with the new voice.
         prepare(_currentDate.value)
@@ -194,8 +212,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         _clips.value = emptyList()
         _lessonTitle.value = ""
         _totalClips.value = 0
-        _currentIndex.value = 0
-        _currentClipText.value = ""
+        _currentClip.value = CurrentClip.EMPTY
         _playbackState.value = PlaybackController.State.IDLE
         _error.value = null
         // Clear the saved resume position so the new week starts at clip 0.
@@ -282,25 +299,34 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         playbackCollectJobs.clear()
 
         // Mirror the controller's StateFlows into the ViewModel's exposed flows.
+        //
+        // Index and text arrive as separate flows from the controller, so they
+        // are joined here into one CurrentClip. Resolving the clip from the
+        // controller's own list (not _clips.value) keeps index and text from
+        // ever disagreeing.
         playbackCollectJobs.add(viewModelScope.launch { controller.state.collect { _playbackState.value = it } })
-        playbackCollectJobs.add(viewModelScope.launch { controller.currentIndex.collect { idx ->
-            _currentIndex.value = idx
-            val clip = _clips.value.getOrNull(idx)
-            _currentCitation.value = clip?.citation?.displayName
-        } })
+        playbackCollectJobs.add(viewModelScope.launch {
+            controller.currentIndex.collect { idx ->
+                val clip = controller.clipsAt(idx)
+                _currentClip.value = CurrentClip(
+                    index = idx,
+                    text = clip?.text ?: "",
+                    citation = clip?.citation?.displayName,
+                )
+            }
+        })
         playbackCollectJobs.add(viewModelScope.launch { controller.totalClips.collect { _totalClips.value = it } })
-        playbackCollectJobs.add(viewModelScope.launch { controller.currentClipText.collect { _currentClipText.value = it } })
 
         // Push clip/state changes to the notification. This replaces re-sending
         // ACTION_START per clip, which re-acquired the wake lock on every clip
         // boundary and rebuilt the notification from stale intent extras.
         //
-        // A plain combine of the three flows would fire once per upstream change
-        // with two of the three stale; snapshotFlow reads all three together and
-        // conflates, so a clip change that also flips state posts one update.
+        // A plain combine would fire once per upstream change with the other
+        // value stale; snapshotFlow reads both together and conflates, so a
+        // clip change that also flips state posts one update.
         playbackCollectJobs.add(viewModelScope.launch {
             androidx.compose.runtime.snapshotFlow {
-                Triple(_currentClipText.value, _currentCitation.value, _playbackState.value)
+                _currentClip.value to _playbackState.value
             }
             .collect { syncPlaybackNotification() }
         })
@@ -327,7 +353,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Skip to the next clip. Updates the displayed text and playback position. */
     fun skipNext() {
-        val next = _currentIndex.value + 1
+        val next = _currentClip.value.index + 1
         if (next < _totalClips.value) {
             updateClipTextFor(next)
             val controller = getOrCreateController() ?: return
@@ -342,7 +368,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Skip to the previous clip. Updates the displayed text and playback position. */
     fun skipPrevious() {
-        val prev = _currentIndex.value - 1
+        val prev = _currentClip.value.index - 1
         if (prev >= 0) {
             updateClipTextFor(prev)
             val controller = getOrCreateController() ?: return
@@ -378,16 +404,19 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Instantly update [currentClipText] when seeking, so the UI reflects the
-     * new position without waiting for synthesis to complete.
+     * Optimistically show [index] when seeking, so the UI reflects the new
+     * position without waiting for synthesis to complete.
+     *
+     * The controller's currentIndex collector will overwrite this with the same
+     * value once playback actually moves; this just closes the gap.
      */
     private fun updateClipTextFor(index: Int) {
-        val clip = _clips.value.getOrNull(index)
-        if (clip != null) {
-            _currentClipText.value = clip.text
-            _currentIndex.value = index
-            _currentCitation.value = clip.citation?.displayName
-        }
+        val clip = _clips.value.getOrNull(index) ?: return
+        _currentClip.value = CurrentClip(
+            index = index,
+            text = clip.text,
+            citation = clip.citation?.displayName,
+        )
     }
 
     fun pause() {
@@ -424,8 +453,8 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     private fun startPlaybackService() {
         val intent = android.content.Intent(context, com.comefollowreed.service.PlaybackService::class.java).apply {
             action = com.comefollowreed.service.PlaybackService.ACTION_START
-            putExtra(com.comefollowreed.service.PlaybackService.EXTRA_CLIP_TEXT, _currentClipText.value)
-            putExtra(com.comefollowreed.service.PlaybackService.EXTRA_CITATION, _currentCitation.value)
+            putExtra(com.comefollowreed.service.PlaybackService.EXTRA_CLIP_TEXT, _currentClip.value.text)
+            putExtra(com.comefollowreed.service.PlaybackService.EXTRA_CITATION, _currentClip.value.citation)
             putExtra(com.comefollowreed.service.PlaybackService.EXTRA_IS_PLAYING, true)
         }
         context.startForegroundService(intent)
@@ -452,9 +481,10 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     private fun syncPlaybackNotification() {
         // No instance yet: ACTION_START carries the current state when the
         // service is started, so there is nothing to push.
+        val clip = _currentClip.value
         com.comefollowreed.service.PlaybackService.instance?.updatePlaybackInfo(
-            clipText = _currentClipText.value,
-            citation = _currentCitation.value,
+            clipText = clip.text,
+            citation = clip.citation,
             playing = _playbackState.value == PlaybackController.State.PLAYING,
         )
     }
@@ -521,9 +551,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         playbackController?.stop()
         playbackController = null
         _totalClips.value = 0
-        _currentIndex.value = 0
-        _currentClipText.value = ""
-        _currentCitation.value = null
+        _currentClip.value = CurrentClip.EMPTY
         _playbackState.value = PlaybackController.State.IDLE
         prepare(_currentDate.value)
     }
