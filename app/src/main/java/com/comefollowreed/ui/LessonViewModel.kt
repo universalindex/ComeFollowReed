@@ -506,19 +506,11 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         context.startForegroundService(serviceIntent)
     }
 
-    /** Stop the prepare service for a specific week. */
-    fun stopPrepare(weekId: String) {
-        stopPrepareService(weekId)
-        _isPreparingAll.value = false
-    }
-
-    private fun stopPrepareService(weekId: String) {
-        val stopIntent = android.content.Intent(context, com.comefollowreed.service.PrepareService::class.java).apply {
-            action = com.comefollowreed.service.PrepareService.STOP_ACTION
-            putExtra(com.comefollowreed.service.PrepareService.EXTRA_WEEK_ID, weekId)
-        }
-        context.startService(stopIntent)
-    }
+    // Stopping a prepare run is handled entirely by PrepareService's
+    // STOP_ACTION, which MainActivity.handleStopPrepareIntent dispatches to
+    // directly. It used to be mirrored here by stopPrepare()/stopPrepareService(),
+    // but nothing called them - the notification's Stop action never routed
+    // through the ViewModel, so both were dead code.
 
     /** Delete all cached audio for all weeks and all voices. */
     fun clearAllAudio() {
