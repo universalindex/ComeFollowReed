@@ -41,8 +41,10 @@ class PlaybackController(
     private val _totalClips = MutableStateFlow(0)
     val totalClips: StateFlow<Int> = _totalClips.asStateFlow()
 
-    private val _currentClipText = MutableStateFlow("")
-    val currentClipText: StateFlow<String> = _currentClipText.asStateFlow()
+    // No currentClipText flow: consumers resolve the clip via clipsAt(index)
+    // from this controller's own list, so index and text cannot drift apart.
+    // It used to be a separate flow written alongside _currentIndex, which let
+    // an observer see one without the other.
 
     private var audioTrack: AudioTrack? = null
     private var playbackJob: Job? = null
@@ -131,7 +133,6 @@ class PlaybackController(
 
             val clip = clips[i]
             _currentIndex.value = i
-            _currentClipText.value = clip.text
 
             // Get or render the clip's audio (voice-keyed by sid).
             val samples = audioStore.readClip(weekId, i, sid) ?: run {
