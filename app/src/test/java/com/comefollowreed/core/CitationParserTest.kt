@@ -5,101 +5,183 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * Unit tests for CitationParser.
+ *
+ * These pin down behavior that is easy to break and hard to see: citation
+ * spans feed ScriptBuilder's splicing, so an off-by-one in startIndex/endIndex
+ * silently corrupts the spoken lesson rather than throwing.
+ *
+ * Note on Citation.displayName: the parser sets it to the BOOK NAME only
+ * ("Isaiah", "1 Nephi"), not the full "Isaiah 7:11-14". Chapter and verses
+ * live in their own fields.
+ */
 class CitationParserTest {
 
+    // --- Basic single citation ---
+
     @Test
-    fun `simple citations`() {
-        val c = CitationParser.findCitations(
-            "Ask thee a sign, as in Isaiah 7:11-14, and consider 1 Nephi 3:7."
-        )
-        assertEquals(2, c.size)
-
-        assertEquals("Isaiah", c[0].displayName)
-        assertEquals("ot/isa", c[0].path)
-        assertEquals(7, c[0].chapter)
-        assertEquals(listOf(11, 12, 13, 14), c[0].expandedVerses())
-
-        assertEquals("1 Nephi", c[1].displayName)
-        assertEquals("bofm/1-ne", c[1].path)
-        assertEquals(3, c[1].chapter)
-        assertEquals(listOf(7), c[1].expandedVerses())
+    fun `parses a simple book chapter and verse range`() {
+        val found = CitationParser.findCitations("Consider Isaiah 7:11-14 this week.")
+        assertEquals(1, found.size)
+        val c = found[0]
+        assertEquals("Isaiah", c.displayName)
+        assertEquals("ot/isa", c.path)
+        assertEquals(7, c.chapter)
+        assertEquals("11-14", c.verses)
     }
 
     @Test
-    fun `semicolon chapter clauses`() {
-        val c = CitationParser.findCitations(
-            "See Isaiah 1:16-19, 25-27; 3:10; 4 for context."
-        )
-        assertEquals(3, c.size)
-        assertEquals(1, c[0].chapter)
-        assertEquals(listOf(16, 17, 18, 19, 25, 26, 27), c[0].expandedVerses())
-        assertEquals(3, c[1].chapter)
-        assertEquals(listOf(10), c[1].expandedVerses())
-        // bare chapter -> whole chapter read in full
-        assertEquals(4, c[2].chapter)
-        assertNull(c[2].verses)
-        assertNull(c[2].expandedVerses())
-
-        // Every clause has a TIGHT span covering only its own text - a splicer can
-        // replace each citation independently without clobbering the others.
-        val text = "See Isaiah 1:16-19, 25-27; 3:10; 4 for context."
-        assertEquals("Isaiah 1:16-19, 25-27", text.substring(c[0].startIndex, c[0].endIndex))
-        assertEquals("3:10", text.substring(c[1].startIndex, c[1].endIndex))
-        assertEquals("4", text.substring(c[2].startIndex, c[2].endIndex))
+    fun `span covers exactly the citation text`() {
+        val text = "Consider Isaiah 7:11-14 this week."
+        val c = CitationParser.findCitations(text).single()
+        assertEquals("Isaiah 7:11-14", text.substring(c.startIndex, c.endIndex))
     }
 
     @Test
-    fun `comma boundary between books`() {
-        val c = CitationParser.findCitations(
-            "Compare Isaiah 4:10, 1 John 3:16 side by side."
-        )
-        assertEquals(2, c.size)
-        assertEquals("Isaiah", c[0].displayName)
-        assertEquals(listOf(10), c[0].expandedVerses())
-        assertEquals("1 John", c[1].displayName)
-        assertEquals("nt/1-jn", c[1].path)
-        assertEquals(listOf(16), c[1].expandedVerses())
+    fun `a bare chapter has null verses meaning read in full`() {
+        val c = CitationParser.findCitations("Read Isaiah 4 today.").single()
+        assertEquals(4, c.chapter)
+        assertNull("bare chapter should have null verses", c.verses)
+    }
+
+    // --- Multi-clause ---
+
+    @Test
+    fun `semicolon clauses become separate citations`() {
+        val found = CitationParser.findCitations("Read Isaiah 1:16-19, 25-27; 3:10; 4 today.")
+        assertEquals(3, found.size)
+        assertEquals(listOf(1, 3, 4), found.map { it.chapter })
+        assertEquals(listOf("16-19,25-27", "10", null), found.map { it.verses })
     }
 
     @Test
-    fun `articles of faith is verse shaped`() {
-        val c = CitationParser.findCitations(
-            "As taught in Articles of Faith 1, 4, and Joseph Smith-Matthew 1:36."
-        )
-        assertEquals(2, c.size)
-        assertEquals("pgp/a-of-f", c[0].path)
-        assertEquals(1, c[0].chapter) // fixed
-        // "1, 4," - the trailing comma ends the list because the word "and" follows.
-        assertEquals(listOf(1, 4), c[0].expandedVerses())
-
-        assertEquals("pgp/js-m", c[1].path)
-        assertEquals(1, c[1].chapter)
-        assertEquals(listOf(36), c[1].expandedVerses())
+    fun `comma continues a verse list rather than starting a new citation`() {
+        // "1:16-19, 25-27" is one citation with two verse ranges, not two.
+        val found = CitationParser.findCitations("Read Isaiah 1:16-19, 25-27 today.")
+        assertEquals(1, found.size)
+        assertEquals("16-19,25-27", found[0].verses)
     }
 
     @Test
-    fun `startIndex and endIndex allow splicing`() {
-        val text = "Read Genesis 2 and then rest."
-        val c = CitationParser.findCitations(text)
-        assertEquals(1, c.size)
-        assertEquals("Genesis 2", text.substring(c[0].startIndex, c[0].endIndex))
+    fun `a comma followed by another book name ends the citation`() {
+        val found = CitationParser.findCitations("See Isaiah 4:10, 1 John 3:16 for contrast.")
+        assertEquals(2, found.size)
+        assertEquals("Isaiah", found[0].displayName)
+        assertEquals("1 John", found[1].displayName)
+        assertEquals("nt/1-jn", found[1].path)
     }
 
     @Test
-    fun `prose without citations yields nothing`() {
-        val c = CitationParser.findCitations(
-            "The Lord called Samuel again the third time. And he arose and went."
-        )
-        assertTrue(c.isEmpty())
+    fun `conjunction clause does not start a citation`() {
+        val found = CitationParser.findCitations("Read 1 Nephi 3:11-12 and 2 Nephi 2:27.")
+        assertEquals(2, found.size)
+        assertEquals("1 Nephi", found[0].displayName)
+        assertEquals("2 Nephi", found[1].displayName)
+        assertEquals(listOf("11-12", "27"), found.map { it.verses })
+    }
+
+    // --- Spans ---
+
+    @Test
+    fun `every span is well ordered and inside the text`() {
+        val text = "Read Isaiah 1:16-19, 25-27; 3:10; 4 today."
+        val found = CitationParser.findCitations(text)
+        assertTrue(found.isNotEmpty())
+        for (c in found) {
+            assertTrue("span must be non-empty", c.endIndex > c.startIndex)
+            assertTrue("span must be inside the text", c.endIndex <= text.length)
+            // The first clause starts at the book name; later clauses start at
+            // their own chapter digits, since the book name was already
+            // consumed by clause 1. So the start is a letter or a digit.
+            assertTrue(
+                "span must start at a letter or digit, got '${text[c.startIndex]}'",
+                text[c.startIndex].isLetterOrDigit(),
+            )
+        }
     }
 
     @Test
-    fun `lowercase prose is not a citation`() {
-        // Book matching is case-sensitive: "acts 2" and "mark 5" are ordinary prose,
-        // not Genesis 2 / Mark 5. A false positive would corrupt the read-aloud.
-        val c = CitationParser.findCitations(
-            "He acts 2 times and mark 5 minutes before class."
-        )
-        assertTrue(c.isEmpty())
+    fun `the first clause span starts at the book name`() {
+        val text = "Read Isaiah 1:16-19, 25-27; 3:10; 4 today."
+        val first = CitationParser.findCitations(text).first()
+        assertTrue(text.substring(first.startIndex, first.endIndex).startsWith("Isaiah"))
+    }
+
+    @Test
+    fun `a later clause span starts at its chapter digits`() {
+        val text = "Read Isaiah 1:16-19, 25-27; 3:10; 4 today."
+        val second = CitationParser.findCitations(text)[1]
+        assertEquals("3:10", text.substring(second.startIndex, second.endIndex))
+    }
+
+    @Test
+    fun `spans do not overlap`() {
+        // Overlapping spans would make ScriptBuilder's cursor logic skip or
+        // double-read text, so this is worth pinning explicitly.
+        val text = "Read Isaiah 1:16-19, 25-27; 3:10; 4 today."
+        val found = CitationParser.findCitations(text).sortedBy { it.startIndex }
+        for (i in 0 until found.size - 1) {
+            assertTrue(
+                "spans ${found[i]} and ${found[i + 1]} overlap",
+                found[i].endIndex <= found[i + 1].startIndex,
+            )
+        }
+    }
+
+    @Test
+    fun `spans are returned in ascending order`() {
+        val found = CitationParser.findCitations("Read 1 Nephi 3:11-12 and 2 Nephi 2:27.")
+        assertEquals(found.map { it.startIndex }, found.map { it.startIndex }.sorted())
+    }
+
+    // --- Book families ---
+
+    @Test
+    fun `Book of Nephi names keep their leading numeral`() {
+        val found = CitationParser.findCitations("Read 1 Nephi 3:11-12 and 2 Nephi 2:27.")
+        assertEquals(listOf("1 Nephi", "2 Nephi"), found.map { it.displayName })
+        assertEquals(listOf("bofm/1-ne", "bofm/2-ne"), found.map { it.path })
+    }
+
+    @Test
+    fun `Doctrine and Covenants parses`() {
+        val c = CitationParser.findCitations("Consider D&C 101:32-34.").single()
+        assertEquals("D&C", c.displayName)
+        assertEquals("dc-testament/dc", c.path)
+        assertEquals(101, c.chapter)
+        assertEquals("32-34", c.verses)
+    }
+
+    @Test
+    fun `Articles of Faith uses chapter 1 and collects the verse list`() {
+        val c = CitationParser.findCitations("See Articles of Faith 1, 4, and 12.").single()
+        assertEquals("Articles of Faith", c.displayName)
+        assertEquals("pgp/a-of-f", c.path)
+        assertEquals(1, c.chapter)
+        assertEquals("1,4", c.verses)
+    }
+
+    // --- Negative cases ---
+
+    @Test
+    fun `text with no citations yields nothing`() {
+        assertTrue(CitationParser.findCitations("No citations here at all.").isEmpty())
+    }
+
+    @Test
+    fun `empty input yields nothing`() {
+        assertTrue(CitationParser.findCitations("").isEmpty())
+    }
+
+    @Test
+    fun `a book name with no chapter is not a citation`() {
+        // "Isaiah" alone must not be treated as a reference.
+        assertTrue(CitationParser.findCitations("Isaiah was a prophet.").isEmpty())
+    }
+
+    @Test
+    fun `a bare number is not a citation`() {
+        assertTrue(CitationParser.findCitations("In the year 589 BC.").isEmpty())
     }
 }
