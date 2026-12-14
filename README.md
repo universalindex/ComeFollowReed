@@ -2,6 +2,10 @@
 
 An Android app that reads [Come, Follow Me](https://www.churchofjesuschrist.org/study/general-conference/2026/04/come-follow-me) lessons aloud using on-device text-to-speech, with scripture references automatically expanded and read inline.
 
+As a disclaimer this entire project was coded almost exclusively by Qwen4-35b-a3b-Q6
+It was done as an experiment to see how effective the model is, and also to build the app for me to use with minimal effort.
+The software is provided as is with absolutely no warranty, if you use it and it breaks something it's on you. 
+
 ## Features
 
 - **Weekly lesson playback**: Fetches the current week's Come, Follow Me lesson and converts it to an audio script
