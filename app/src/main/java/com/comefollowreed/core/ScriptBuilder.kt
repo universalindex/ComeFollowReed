@@ -6,10 +6,10 @@ package com.comefollowreed.core
  * Rules (from the app spec):
  *  - Lesson prose is read as-is, split at sentence boundaries so each clip is
  *    a reasonable TTS unit (Kokoro is configured with maxNumSentences = 1).
- *  - When a scripture citation appears mid-sentence, the sentence is SPLICED:
- *    the text before the citation becomes one clip, the citation is announced
- *    ("Read Isaiah chapter 7, verses 11 through 14."), the fetched verses are
- *    read one clip per verse, then the text after the citation continues.
+ *  - A scripture citation is announced where it appears in the prose, but its
+ *    verse text is DEFERRED to the end of that section - one Section is one h3
+ *    heading, so the scripture plays as a block just before the next heading.
+ *    Reading a chapter mid-sentence pulls the listener out of the lesson.
  *  - A citation whose verses could not be fetched (offline, bad parse) still
  *    gets its announcement clip so the listener knows a reference was skipped.
  *
@@ -67,9 +67,9 @@ object ScriptBuilder {
         // Track full-chapter citations already played (across entire lesson).
         val playedChapters = mutableSetOf<String>()
 
-        // Process each section individually. Full-chapter citations are deferred
-        // to the end of each <h3> section (not the entire <h2> group) and played
-        // once. Verse-specific citations play inline immediately.
+        // Process each section individually. All citations are deferred to the end
+        // of each <h3> section - one Section is one heading, so this is "just
+        // before the next heading" - and each chapter is played once per lesson.
         for (section in lesson.sections) {
             add(section.heading, isScripture = false)
 
@@ -80,8 +80,7 @@ object ScriptBuilder {
                 continue
             }
 
-            // Deferred citations for this section (when toggle is on, ALL
-            // citations are deferred; otherwise only full-chapter ones).
+            // Whole-chapter citations held back until the end of the section.
             val deferredCitations = mutableListOf<Citation>()
 
             var cursor = 0
@@ -94,18 +93,39 @@ object ScriptBuilder {
 
                 val chapterKey = "${citation.path}/${citation.chapter}"
 
-                // Always defer verse text to end of section, but announce inline
-                // so the listener knows what scripture is being referenced here.
-                if (!playedChapters.contains(chapterKey)
-                    && deferredCitations.none { "${it.path}/${it.chapter}" == chapterKey }
-                ) {
-                    deferredCitations.add(citation)
-                    add(announcementFor(citation), isScripture = true, citation = citation)
+                // A whole-chapter citation (no verse spec) is deferred to the end
+                // of the section. One Section is one h3 heading, so the scripture
+                // plays as a block just before the next heading rather than pulling
+                // the listener out of the lesson mid-sentence.
+                if (citation.verses == null) {
+                    if (!playedChapters.contains(chapterKey)
+                        && deferredCitations.none { "${it.path}/${it.chapter}" == chapterKey }
+                    ) {
+                        deferredCitations.add(citation)
+                        add(announcementFor(citation), isScripture = true, citation = citation)
+                    }
+                    continue
+                }
+
+                // A verse-specific citation splices inline: announce it, read its
+                // verses, then carry on with the prose. Deferring these too read
+                // every scripture at the end of the section, which is not wanted.
+                //
+                // fetchVerses returns the WHOLE CHAPTER, so a second citation in
+                // the same chapter ("Isaiah 7:11" then "Isaiah 7:12") would read
+                // that chapter twice. Announce it either way so the reference is
+                // not lost, but only read the verses the first time.
+                add(announcementFor(citation), isScripture = true, citation = citation)
+                if (!playedChapters.contains(chapterKey)) {
+                    for (verse in fetchVerses(citation)) {
+                        add(verse, isScripture = true, citation = citation)
+                    }
+                    playedChapters.add(chapterKey)
                 }
             }
             addProse(body.substring(cursor))
 
-            // Flush deferred citations at the end of this section.
+            // Flush deferred whole-chapter citations at the end of this section.
             if (deferredCitations.isNotEmpty()) {
                 add("Reading scripture referenced in this section.", isScripture = true)
                 for (citation in deferredCitations) {

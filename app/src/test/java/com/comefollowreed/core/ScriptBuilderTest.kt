@@ -148,27 +148,67 @@ class ScriptBuilderTest {
     // --- Scripture splicing ---
 
     @Test
-    fun `a fetchable citation announces inline and reads verses at section end`() {
+    fun `a verse citation splices inline - announce then verses then prose`() {
         val clips = ScriptBuilder.build(
             lesson("Sunday" to "Consider Isaiah 7:11-14 closely."),
         ) { listOf("Ask a sign.", "Ask a second sign.") }
 
-        val scripture = clips.filter { it.isScripture }
-        assertTrue("expected scripture clips, got ${clips.map { it.text }}", scripture.isNotEmpty())
+        // Per the spec at the top of ScriptBuilder: a verse-specific citation is
+        // announced, its verses are read, then the surrounding prose continues.
+        // It is NOT deferred to the end of the section.
+        val texts = clips.map { it.text }
+        val announceAt = texts.indexOfFirst { it.contains("Read Isaiah") }
+        val firstVerseAt = texts.indexOfFirst { it.contains("Ask a sign.") }
+        val proseAfterAt = texts.indexOfFirst { it.contains("closely.") }
 
-        // Verse text is deferred to the end of the section, and the citation is
-        // announced twice: once inline where it appeared, once in the flush
-        // block. That is the designed behavior - the listener hears the
-        // reference in context, then the verses in one uninterrupted block.
-        val announcements = scripture.filter { it.text.contains("Read Isaiah") }
-        assertEquals("expected inline + flush announcements", 2, announcements.size)
-        assertTrue(scripture.any { it.text.contains("Ask a sign.") })
-        assertTrue(scripture.any { it.text.contains("Ask a second sign.") })
+        assertTrue("expected an inline announcement, got $texts", announceAt >= 0)
+        assertTrue("expected the verses to follow the announcement", firstVerseAt > announceAt)
+        assertTrue(
+            "expected prose to resume after the verses, got $texts",
+            proseAfterAt > firstVerseAt,
+        )
 
-        // Verses must come after the flush marker, not interleaved with prose.
-        val flushAt = scripture.indexOfFirst { it.text.startsWith("Reading scripture") }
-        val firstVerseAt = scripture.indexOfFirst { it.text.startsWith("Ask a sign.") }
-        assertTrue("verses should follow the flush marker", flushAt in 0 until firstVerseAt)
+        // A verse citation must not be announced a second time in a flush block.
+        val announcements = clips.count { it.isScripture && it.text.contains("Read Isaiah") }
+        assertEquals("verse citation should be announced once", 1, announcements)
+    }
+
+    @Test
+    fun `a whole chapter citation is deferred to the end of the section`() {
+        // "Isaiah 4" with no verse spec parses to verses == null, which is what
+        // marks a whole-chapter citation. A bare "chapter 4" is not a citation.
+        val clips = ScriptBuilder.build(
+            lesson("Sunday" to "Consider Isaiah 4 this week."),
+        ) { listOf("Blessed are the poor.") }
+
+        val texts = clips.map { it.text }
+        val flushAt = texts.indexOfFirst { it.startsWith("Reading scripture") }
+        assertTrue("expected a flush block for a whole-chapter citation, got $texts", flushAt >= 0)
+
+        val announceAt = texts.indexOfFirst { it.contains("Read Isaiah") }
+        assertTrue("expected an inline announcement too, got $texts", announceAt >= 0)
+        assertTrue(
+            "the announcement should precede the flush block",
+            announceAt < flushAt,
+        )
+
+        // The verse text must land in the flush block, after the marker.
+        val verseAt = texts.indexOfFirst { it.contains("Blessed are the poor.") }
+        assertTrue("verses should follow the flush marker", flushAt < verseAt)
+    }
+
+    @Test
+    fun `a repeated chapter is read only once`() {
+        val clips = ScriptBuilder.build(
+            lesson(
+                "Sunday" to "Consider Isaiah 7:11. Also Isaiah 7:12 is worth noting.",
+            ),
+        ) { listOf("Verse text.") }
+
+        // The inline path marks the chapter played, so the second citation in the
+        // same chapter does not re-read it.
+        val verses = clips.count { it.text == "Verse text." }
+        assertEquals("chapter should be read once", 1, verses)
     }
 
     @Test

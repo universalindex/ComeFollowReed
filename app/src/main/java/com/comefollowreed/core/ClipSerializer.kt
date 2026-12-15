@@ -13,16 +13,28 @@ package com.comefollowreed.core
  *
  * Format (versioned so an old cache is discarded rather than mis-parsed):
  *
- *     cfmc-clips-v2
+ *     cfmc-clips-v3
  *     {index}\t{isScripture}\t{citation}\t{text}\n
  *     ...
  *
  * The citation field is itself `~`-separated: displayName, path, chapter, verses.
  * Text fields escape `\`, tab, newline and carriage return.
+ *
+ * The version must be bumped whenever the clip list's ORDER or CONTENT changes,
+ * not only when the encoding does: a cached script is replayed verbatim, so a
+ * stale one keeps whatever ordering rules the previous build used.
  */
 object ClipSerializer {
 
-    private const val FORMAT = "cfmc-clips-v2"
+    /**
+     * Bumped when the ORDER or CONTENT of the clip list changes, not just the
+     * encoding - a cached script is replayed verbatim, so a stale one silently
+     * keeps the old ordering rules.
+     *
+     * v3: verse-specific citations are now spliced inline instead of being
+     * deferred to the end of the section. Only whole-chapter citations defer.
+     */
+    private const val FORMAT = "cfmc-clips-v3"
 
     /** Encode [clips], or null if nothing to store (avoids caching an empty script). */
     fun serialize(clips: List<ScriptBuilder.Clip>): String? {
