@@ -111,16 +111,14 @@ object ScriptBuilder {
                 // verses, then carry on with the prose. Deferring these too read
                 // every scripture at the end of the section, which is not wanted.
                 //
-                // fetchVerses returns the WHOLE CHAPTER, so a second citation in
-                // the same chapter ("Isaiah 7:11" then "Isaiah 7:12") would read
-                // that chapter twice. Announce it either way so the reference is
-                // not lost, but only read the verses the first time.
+                // No dedup here on purpose. fetchVerses returns only the verses
+                // this citation names (ScriptureRepository.expandCitation honours
+                // Citation.verses), so "Isaiah 7:11" and "Isaiah 7:12" are different
+                // verses and both must be read. playedChapters guards whole-chapter
+                // reads, which do repeat - see the branch above.
                 add(announcementFor(citation), isScripture = true, citation = citation)
-                if (!playedChapters.contains(chapterKey)) {
-                    for (verse in fetchVerses(citation)) {
-                        add(verse, isScripture = true, citation = citation)
-                    }
-                    playedChapters.add(chapterKey)
+                for (verse in fetchVerses(citation)) {
+                    add(verse, isScripture = true, citation = citation)
                 }
             }
             addProse(body.substring(cursor))

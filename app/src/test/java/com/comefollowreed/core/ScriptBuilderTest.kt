@@ -198,17 +198,40 @@ class ScriptBuilderTest {
     }
 
     @Test
-    fun `a repeated chapter is read only once`() {
+    fun `two verse citations in the same chapter both read their own verses`() {
+        // fetchVerses returns only the verses a citation names, so "Isaiah 7:11"
+        // and "Isaiah 7:12" are DIFFERENT verses and both must be read. Deduping
+        // on chapter here would silently drop verse 12.
+        var calls = 0
         val clips = ScriptBuilder.build(
             lesson(
                 "Sunday" to "Consider Isaiah 7:11. Also Isaiah 7:12 is worth noting.",
             ),
-        ) { listOf("Verse text.") }
+        ) {
+            calls++
+            listOf(if (calls == 1) "Verse 11." else "Verse 12.")
+        }
 
-        // The inline path marks the chapter played, so the second citation in the
-        // same chapter does not re-read it.
-        val verses = clips.count { it.text == "Verse text." }
-        assertEquals("chapter should be read once", 1, verses)
+        val texts = clips.map { it.text }
+        assertTrue("verse 11 should be read, got $texts", texts.contains("Verse 11."))
+        assertTrue("verse 12 should be read, got $texts", texts.contains("Verse 12."))
+        assertEquals("both citations should fetch", 2, calls)
+    }
+
+    @Test
+    fun `a repeated whole chapter citation is deferred and read once`() {
+        // Whole-chapter citations (no verse spec) DO repeat, so those are the ones
+        // worth deduping - and they defer to the end of the section.
+        val clips = ScriptBuilder.build(
+            lesson("Sunday" to "Consider Isaiah 7. Later, Isaiah 7 again."),
+        ) { listOf("Chapter text.") }
+
+        val texts = clips.map { it.text }
+        val flushAt = texts.indexOfFirst { it.startsWith("Reading scripture") }
+        assertTrue("expected a flush block, got $texts", flushAt >= 0)
+
+        val chapterReads = texts.count { it == "Chapter text." }
+        assertEquals("whole chapter should be read once", 1, chapterReads)
     }
 
     @Test
