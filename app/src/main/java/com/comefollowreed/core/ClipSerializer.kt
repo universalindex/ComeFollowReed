@@ -33,8 +33,18 @@ object ClipSerializer {
      *
      * v3: verse-specific citations are now spliced inline instead of being
      * deferred to the end of the section. Only whole-chapter citations defer.
+     *
+     * v4: whole-chapter citations are no longer announced inline. The deferral
+     * branch used to emit an announcement AND the end-of-section flush emitted
+     * one, so every whole-chapter reference was read twice - once bare mid-prose
+     * with no verses, then again with its verses at the end of the section.
+     *
+     * v4 was missed the first time this rule was applied and the double read
+     * survived a rebuild, because reinstalling does not clear filesDir: the
+     * cached v3 script was replayed verbatim. Bump this on EVERY clip-list
+     * change, including removing a clip.
      */
-    private const val FORMAT = "cfmc-clips-v3"
+    private const val FORMAT = "cfmc-clips-v4"
 
     /** Encode [clips], or null if nothing to store (avoids caching an empty script). */
     fun serialize(clips: List<ScriptBuilder.Clip>): String? {
