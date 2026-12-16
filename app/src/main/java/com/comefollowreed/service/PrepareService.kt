@@ -109,7 +109,15 @@ class PrepareService : Service() {
         // Cancel any existing job for this week AFTER going foreground.
         activeJobs[weekId]?.cancel()
 
-        val job = serviceScope.launch {
+        // Start LAZY and register before starting. launch() on an IO dispatcher
+        // can begin executing immediately, so the job's finally block could run
+        // activeJobs.remove(weekId) before the assignment below ever happened -
+        // leaving the map empty while the job ran, and the other completion
+        // paths' "is anything still active" checks reading a stale answer.
+        // Declared outside the block because the finally needs it to check that
+        // the map still holds THIS job before removing it.
+        lateinit var job: Job
+        job = serviceScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
                 val engine = tts ?: withContext(Dispatchers.IO) {
                     // Try ML Kit first, fall back to Kitten.
@@ -201,10 +209,15 @@ class PrepareService : Service() {
                 }
                 broadcastProgress(weekId, 0, 0, finished = true)
             } finally {
-                activeJobs.remove(weekId)
+                // Only remove OUR entry. A prepare for the same week started while
+                // this one ran would have replaced the map value, and removing by
+                // key alone would delete the newer job - after which nothing in the
+                // map tracks it and the service can stopForeground out from under it.
+                if (activeJobs[weekId] === job) activeJobs.remove(weekId)
             }
         }
         activeJobs[weekId] = job
+        job.start()
     }
 
     /**

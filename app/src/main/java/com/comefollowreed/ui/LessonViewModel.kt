@@ -126,6 +126,10 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         // Stop any current playback and recreate controller with new voice.
         activeController?.stop()
         activeController = null
+        // Drop the collectors bound to the controller just stopped, so they cannot
+        // keep mirroring a dead controller into _playbackState. Same leak fixed in
+        // stop(), resetForNewWeek() and clearAllAudio().
+        cancelPlaybackCollectors()
         // Reset playback state.
         _totalClips.value = 0
         _currentClip.value = CurrentClip.EMPTY
