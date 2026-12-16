@@ -4,6 +4,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -238,29 +239,59 @@ class PlaybackController(
 
     private fun playSamples(samples: FloatArray) {
         val pcmBytes = floatToPcm16(samples)
+        if (pcmBytes.isEmpty()) return
 
         // Use MODE_STATIC for whole-clip playback: the buffer is written once
         // and the hardware drains it without underrun, which eliminates the
         // crackling caused by MODE_STREAM + busy-wait polling.
-        val track = AudioTrack(
-            AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                .build(),
-            AudioFormat.Builder()
-                .setSampleRate(audioStore.sampleRate)
-                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .build(),
-            pcmBytes.size,
-            AudioTrack.MODE_STATIC,
-            AudioManager.AUDIO_SESSION_ID_GENERATE,
-        )
-        audioTrack = track
+        //
+        // Every step below can fail, and the failure mode is a FATAL crash rather
+        // than a skipped clip: an AudioTrack that was constructed but not
+        // successfully initialised throws IllegalStateException from play()
+        // ("play() called on uninitialized AudioTrack"). write() and
+        // setPlaybackRate both leave the track half-initialised when they fail, so
+        // the whole sequence is guarded and the track is released on any error.
+        //
+        // Observed after repeated seeking, which is exactly when the audio
+        // resources are under the most pressure.
+        val track = try {
+            AudioTrack(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+                AudioFormat.Builder()
+                    .setSampleRate(audioStore.sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .build(),
+                pcmBytes.size,
+                AudioTrack.MODE_STATIC,
+                AudioManager.AUDIO_SESSION_ID_GENERATE,
+            ).also { audioTrack = it }
+        } catch (e: Exception) {
+            Log.e(TAG, "AudioTrack creation failed", e)
+            return
+        }
 
-        track.write(pcmBytes, 0, pcmBytes.size)
-        track.setPlaybackRate(audioStore.sampleRate)
-        track.play()
+        try {
+            track.write(pcmBytes, 0, pcmBytes.size)
+            // Only set a rate when it differs. Setting the track's own sample rate
+            // back onto itself is a no-op on most versions and throws on some, and
+            // the throw lands here rather than being swallowed.
+            if (audioStore.sampleRate != track.sampleRate) {
+                runCatching { track.setPlaybackRate(audioStore.sampleRate) }
+                    .onFailure { Log.w(TAG, "setPlaybackRate failed", it) }
+            }
+            track.play()
+        } catch (e: Exception) {
+            // A clip that cannot be played must not take the app down. Release the
+            // half-initialised track and let the loop move to the next clip.
+            Log.e(TAG, "AudioTrack start failed; skipping clip", e)
+            if (audioTrack === track) audioTrack = null
+            runCatching { track.release() }
+            return
+        }
 
         // Wait for the static buffer to drain, or until superseded.
         // stop()/start() null audioTrack (via releaseTrack), so the identity
@@ -377,6 +408,8 @@ class PlaybackController(
     }
 
     companion object {
+        private const val TAG = "PlaybackController"
+
         /** How often to re-check the paused flag while the track is not advancing. */
         private const val PAUSE_POLL_MS = 100L
 
