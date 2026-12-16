@@ -52,11 +52,12 @@ object ScriptBuilder {
 
         // Prose is split into sentences so each clip is a natural TTS unit and
         // the progress bar advances per-sentence rather than per-paragraph.
-        // Parenthetical citations like "(Genesis 1:2)" or "(see D&C 101:32-34)"
-        // are stripped so TTS doesn't read them aloud.
+        //
+        // Callers pass already-cleaned text: parenthetical references are stripped
+        // from the whole section body before citation parsing, not here. Stripping
+        // per-fragment broke on unbalanced parens left by the citation split.
         fun addProse(text: String) {
-            val cleaned = stripParentheticalCitations(text)
-            for (sentence in splitSentences(cleaned)) {
+            for (sentence in splitSentences(text)) {
                 add(sentence, isScripture = false)
             }
         }
@@ -83,8 +84,14 @@ object ScriptBuilder {
             // Whole-chapter citations held back until the end of the section.
             val deferredCitations = mutableListOf<Citation>()
 
+            // Strip parenthetical references BEFORE parsing, and parse the
+            // cleaned text. Stripping afterwards ran on the fragments between
+            // citations, which have unbalanced parens: "... testified (Isaiah
+            // 7:14) of ..." was split at the citation, leaving "... testified ("
+            // and ") of ..." as two prose clips with a stray paren each.
+            val body = stripParentheticalCitations(section.bodyText)
+
             var cursor = 0
-            val body = section.bodyText
             for (citation in CitationParser.findCitations(body)) {
                 if (citation.startIndex < cursor || citation.endIndex <= citation.startIndex) continue
 

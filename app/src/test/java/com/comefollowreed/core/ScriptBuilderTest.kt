@@ -198,6 +198,27 @@ class ScriptBuilderTest {
     }
 
     @Test
+    fun `a parenthetical reference does not leave stray punctuation in prose`() {
+        // Regression: stripping parentheticals ran on the fragments BETWEEN
+        // citations, which have unbalanced parens. "... testified (Isaiah 7:14)
+        // of ..." was split at the citation, leaving "... testified (" and
+        // ") of ..." as two clips with a stray paren each.
+        val clips = ScriptBuilder.build(
+            lesson("Sunday" to "The prophets testified (Isaiah 7:14) of these things."),
+        ) { listOf("Verse text.") }
+
+        val prose = clips.filter { !it.isScripture }.map { it.text }
+        assertTrue(
+            "no clip should contain a stray paren, got $prose",
+            prose.none { it.contains("(") || it.contains(")") },
+        )
+        assertTrue(
+            "the sentence should survive as one clean clip, got $prose",
+            prose.any { it.contains("The prophets testified of these things.") },
+        )
+    }
+
+    @Test
     fun `two verse citations in the same chapter both read their own verses`() {
         // fetchVerses returns only the verses a citation names, so "Isaiah 7:11"
         // and "Isaiah 7:12" are DIFFERENT verses and both must be read. Deduping
