@@ -117,7 +117,10 @@ object ScriptBuilder {
                         && deferredCitations.none { "${it.path}/${it.chapter}" == chapterKey }
                     ) {
                         deferredCitations.add(citation)
-                        add(announcementFor(citation), isScripture = true, citation = citation)
+                        // No announcement here. The flush at the end of the section
+                        // announces each deferred chapter itself, so announcing here
+                        // too read every whole-chapter reference twice: once bare,
+                        // mid-prose, then again with its verses.
                     }
                     continue
                 }

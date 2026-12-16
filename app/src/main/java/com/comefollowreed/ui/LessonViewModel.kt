@@ -358,17 +358,35 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
 
     fun play() {
         val controller = createController() ?: return
-        val startIndex = savedResumeIndex()
+        attachController(controller)
+        controller.start(
+            clips = _clips.value,
+            startIndex = savedResumeIndex(),
+            synthesize = { text -> synthesizeClip(text) },
+            scope = viewModelScope,
+        )
+        startPlaybackService()
+    }
 
+    /**
+     * Wire a controller into the ViewModel before starting it.
+     *
+     * Every path that starts a controller MUST go through here. seekTo used to
+     * build a bare controller and start it directly, which left the ViewModel
+     * listening to nothing: pause() drove a controller whose state no one
+     * observed, and the UI never learned the clip had moved.
+     *
+     * Mirrors the controller's StateFlows into the exposed flows.
+     *
+     * Index and text arrive as separate flows from the controller, so they
+     * are joined here into one CurrentClip. Resolving the clip from the
+     * controller's own list (not _clips.value) keeps index and text from
+     * ever disagreeing.
+     */
+    private fun attachController(controller: PlaybackController) {
         // Cancel previous collectors to avoid duplicate/nested updates.
         cancelPlaybackCollectors()
 
-        // Mirror the controller's StateFlows into the ViewModel's exposed flows.
-        //
-        // Index and text arrive as separate flows from the controller, so they
-        // are joined here into one CurrentClip. Resolving the clip from the
-        // controller's own list (not _clips.value) keeps index and text from
-        // ever disagreeing.
         playbackCollectJobs.add(viewModelScope.launch { controller.state.collect { _playbackState.value = it } })
         playbackCollectJobs.add(viewModelScope.launch {
             controller.currentIndex.collect { idx ->
@@ -396,14 +414,6 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
             .collect { syncPlaybackNotification() }
         })
 
-        activeController = controller
-        controller.start(
-            clips = _clips.value,
-            startIndex = startIndex,
-            synthesize = { text -> synthesizeClip(text) },
-            scope = viewModelScope,
-        )
-
         // Persist resume position whenever a clip finishes. The notification is
         // updated by the collector above, not from here - doing it here re-sent
         // ACTION_START per clip and re-acquired the wake lock every time.
@@ -411,7 +421,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
             saveResumeIndex(index + 1)
         }
 
-        startPlaybackService()
+        activeController = controller
     }
 
     /** Skip to the next clip. */
@@ -483,9 +493,15 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         if (index !in 0 until _totalClips.value) return
         updateClipTextFor(index)
         val controller = createController() ?: return
-        activeController = controller
+        // Attach BEFORE seeking. Without this the ViewModel listens to nothing:
+        // pause() drove a controller whose state no one observed, the UI never
+        // learned the clip had moved, and the notification stopped tracking
+        // playback. seekTo also restarts the loop, so the service has to be
+        // re-armed or the notification keeps showing the old clip.
+        attachController(controller)
         controller.seekTo(index, { text -> synthesizeClip(text) }, viewModelScope)
         saveResumeIndex(index)
+        startPlaybackService()
     }
 
     // --- Playback Service integration ---

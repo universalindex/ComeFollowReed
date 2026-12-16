@@ -185,11 +185,18 @@ class ScriptBuilderTest {
         val flushAt = texts.indexOfFirst { it.startsWith("Reading scripture") }
         assertTrue("expected a flush block for a whole-chapter citation, got $texts", flushAt >= 0)
 
-        val announceAt = texts.indexOfFirst { it.contains("Read Isaiah") }
-        assertTrue("expected an inline announcement too, got $texts", announceAt >= 0)
+        // The announcement belongs INSIDE the flush block, not before it. It used
+        // to be emitted both inline and in the flush, so every whole-chapter
+        // reference was read twice - once bare mid-prose, then again with verses.
+        val announcements = texts.filter { it.contains("Read Isaiah") }
+        assertEquals(
+            "the chapter should be announced exactly once, got $announcements",
+            1,
+            announcements.size,
+        )
         assertTrue(
-            "the announcement should precede the flush block",
-            announceAt < flushAt,
+            "the single announcement should be at or after the flush marker, got $texts",
+            texts.indexOfFirst { it.contains("Read Isaiah") } >= flushAt,
         )
 
         // The verse text must land in the flush block, after the marker.
@@ -236,6 +243,27 @@ class ScriptBuilderTest {
             "the prose should survive without parens, got $texts",
             texts.any { it.contains("This week we read") && !it.contains("(") },
         )
+    }
+
+    @Test
+    fun `a whole-chapter reference is announced once, with its verses`() {
+        // The deferral path used to announce the chapter inline AND again in the
+        // end-of-section flush, so every whole-chapter reference was read twice:
+        // once bare mid-prose, then again with its verses.
+        val clips = ScriptBuilder.build(
+            lesson("Sunday" to "Consider Isaiah 7 this week, and Isaiah 8 too."),
+        ) { listOf("Verse text.") }
+
+        val announcements = clips.map { it.text }.filter { it.startsWith("Read Isaiah") }
+        assertEquals(
+            "each chapter should be announced exactly once, got $announcements",
+            listOf("Read Isaiah chapter 7.", "Read Isaiah chapter 8."),
+            announcements,
+        )
+
+        // And each announcement is actually followed by its verses.
+        val verseCount = clips.count { it.text == "Verse text." }
+        assertEquals("both chapters should be read", 2, verseCount)
     }
 
     @Test
