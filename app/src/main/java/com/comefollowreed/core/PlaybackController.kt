@@ -60,20 +60,30 @@ class PlaybackController(
     private val machine = PlaybackMachine()
 
     /**
-     * Set false once this controller has been superseded by another one.
+     * The generation of the loop that this controller has been retired FOR, or -1
+     * when nothing is retired.
      *
      * The generation counter cannot do this job across controllers. Each
      * controller owns its own machine with an independent counter, so a loop in a
      * discarded controller still sees its own generation as current - and its
      * cancelled coroutine's finally block still runs, asynchronously, after the
-     * replacement has started. Without this flag that block writes STOPPED over
-     * the new controller's RENDERING, which is why skip and seek appeared to do
+     * replacement has started. Without a flag that block writes STOPPED over the
+     * new controller's RENDERING, which is why skip and seek appeared to do
      * nothing: the audio moved, the UI did not.
      *
-     * [stop] sets it. The ViewModel is the only thing that retires a controller.
+     * Keyed by generation rather than a plain boolean because a seek reuses this
+     * controller: [start] runs on it while its previous loop is still alive. A
+     * boolean had to be cleared for the new loop, which simultaneously released the
+     * old one - the old loop's finally block then passed the guard and overwrote
+     * the new loop's state. Naming WHICH loop is retired removes that coupling.
+     *
+     * [stop] retires the currently running loop.
      */
     @Volatile
-    private var retired = false
+    private var retiredGeneration: Int = -1
+
+    /** True when [gen] has been retired and must not publish state. */
+    private fun isRetired(gen: Int): Boolean = retiredGeneration == gen
 
     // The generation counter lives on [machine]. It replaced a separate `stopped`
     // boolean that was checked alongside it; the two overlapped completely, and the
@@ -119,11 +129,16 @@ class PlaybackController(
 
         this.clips = clips
 
-        // A start un-retires. stop() sets the flag because the controller is being
-        // replaced, and without clearing it here a controller reused after a stop
-        // would run a loop whose every state write is suppressed - audio would
-        // play with the UI stuck on STOPPED.
-        retired = false
+        // Do NOT clear a controller-wide retired flag here. It used to be cleared,
+        // on the reasoning that a controller reused after stop() would otherwise run
+        // a loop whose every state write was suppressed. That reasoning was right
+        // about the reuse and wrong about the timing: a seek calls start() on the
+        // SAME controller while its previous loop is still running, so clearing the
+        // flag let the OUTGOING loop's finally block pass the guard and write
+        // STOPPED over this start's RENDERING. Skip and seek went dead again.
+        //
+        // Retirement is now per-generation (see retiredGeneration), so un-retiring
+        // one loop cannot release another. Nothing needs to be cleared here at all.
 
         // The machine owns the generation bump and the RENDERING transition. It
         // returns the generation this call's loop must run under; there used to be
@@ -157,7 +172,7 @@ class PlaybackController(
                     // THIS controller; retired fences loops in a controller that
                     // another one has taken over from, which the generation cannot
                     // see because each controller counts independently.
-                    if (!retired && machine.isCurrent(gen) && _state.value != State.PAUSED) {
+                    if (!isRetired(gen) && machine.isCurrent(gen) && _state.value != State.PAUSED) {
                         _state.value = State.STOPPED
                     }
                 }
@@ -187,7 +202,7 @@ class PlaybackController(
             // Re-check after the pause wait: a stop or a retire can land while
             // this loop was sleeping, and publishing an index afterwards would
             // move the UI to a clip that is no longer playing.
-            if (machine.shouldAbort(gen) || retired) return
+            if (machine.shouldAbort(gen) || isRetired(gen)) return
             _currentIndex.value = i
 
             // Get or render the clip's audio. Keyed by the clip TEXT, not by
@@ -204,7 +219,7 @@ class PlaybackController(
             // Synthesis can take long enough for a newer start() or a retire to
             // land. Check again before touching state, or this loop publishes
             // RENDERING over the replacement's PLAYING.
-            if (machine.shouldAbort(gen) || retired) return
+            if (machine.shouldAbort(gen) || isRetired(gen)) return
 
             // A pause requested while this clip was synthesizing lands here. Do
             // not advance: the top of the loop waits for resume and then plays
@@ -232,7 +247,7 @@ class PlaybackController(
         // script, or a startIndex past the end), so it needs the same guard as
         // every other state write. Without it a retired loop with no clips left
         // still publishes STOPPED over its replacement.
-        if (retired || !machine.isCurrent(gen)) return
+        if (isRetired(gen) || !machine.isCurrent(gen)) return
         machine.finishIfNotPaused()
         _state.value = State.STOPPED
     }
@@ -339,14 +354,18 @@ class PlaybackController(
     }
 
     /**
-     * Retire this controller: stop its loop and mark it superseded.
+     * Retire the running loop: stop it and mark its generation superseded.
      *
      * Marking it retired matters beyond stopping the job. A cancelled coroutine's
-     * finally block still runs, asynchronously, and without the flag it would
-     * publish STOPPED after a replacement had already started - see [retired].
+     * finally block still runs, asynchronously, and without the mark it would
+     * publish STOPPED after a replacement had already started.
+     *
+     * Retires the machine's CURRENT generation, read before machine.stop() bumps
+     * it. That is the loop this call is stopping; naming it explicitly is what lets
+     * a later start() on this same controller run unsuppressed.
      */
     fun stop() {
-        retired = true
+        retiredGeneration = machine.generation
         machine.stop()
         playbackJob?.cancel()
         releaseTrack()

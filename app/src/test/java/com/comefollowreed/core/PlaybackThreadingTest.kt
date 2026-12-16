@@ -48,33 +48,75 @@ class PlaybackThreadingTest {
      * Mirrors the controller's retired flag and generation check so the rules can
      * be tested without an AudioTrack.
      */
+    /**
+     * The controller's actual guard: retirement is keyed by GENERATION, not by a
+     * controller-wide boolean.
+     *
+     * This shape exists because a boolean was tried first and broke skip again. A
+     * seek calls start() on the SAME controller while its previous loop is still
+     * running, so the boolean had to be cleared for the new loop - which at the
+     * same time released the old one, whose finally block then overwrote the new
+     * loop's state. Naming which generation is retired removes that coupling.
+     */
     private class Session {
         val machine = PlaybackMachine()
 
         @Volatile
-        var retired = false
+        var retiredGeneration: Int = -1
 
         @Volatile
         var publishedState: PlaybackMachine.State? = null
 
-        /**
-         * Publish only if this generation is still current and the session has not
-         * been retired - the exact guard the controller applies.
-         */
+        fun isRetired(gen: Int) = retiredGeneration == gen
+
         fun publish(gen: Int, state: PlaybackMachine.State) {
-            if (retired || !machine.isCurrent(gen)) return
+            if (isRetired(gen) || !machine.isCurrent(gen)) return
             publishedState = state
         }
 
-        fun start(total: Int, startIndex: Int): Int {
-            retired = false
-            return machine.start(total, startIndex)
-        }
+        fun start(total: Int, startIndex: Int): Int = machine.start(total, startIndex)
 
         fun stop() {
-            retired = true
+            retiredGeneration = machine.generation
             machine.stop()
         }
+    }
+
+    // --- rule 0: reusing a controller must not release its previous loop ---
+
+    /**
+     * Pins generation-keyed retirement: stop() names the generation it is stopping,
+     * so a later start() on the same controller is not released by it.
+     *
+     * THIS IS THE ONLY TEST THAT PINS THE REGRESSION. An earlier version of this
+     * file had a test claiming to cover "a seek on a reused controller", and it was
+     * worthless: it called stop() before the stale publish, and stop() re-retires
+     * everything, which rescued the old boolean semantics. It passed under the
+     * broken code and under the fix alike. Deleted rather than kept as decoration.
+     *
+     * It also cannot be made honest in this stand-in. The real bug needed the
+     * outgoing loop's finally block to run while its generation was still current -
+     * which PlaybackMachine cannot express, because start() bumps the generation and
+     * immediately fences the previous one. Modelling that faithfully needs a
+     * machine that does not fence, i.e. a different class. Do not add a test here
+     * and claim it covers that ordering.
+     */
+    @Test
+    fun `retiring one generation does not retire the next`() {
+        val session = Session()
+        val gen1 = session.start(total = 5, startIndex = 0)
+
+        session.stop()
+        val gen2 = session.start(total = 5, startIndex = 1)
+
+        assertFalse(
+            "a new generation on a stopped controller must be able to publish",
+            session.isRetired(gen2),
+        )
+        assertTrue("the retired generation stays retired", session.isRetired(gen1))
+
+        session.publish(gen2, PlaybackMachine.State.PLAYING)
+        assertEquals(PlaybackMachine.State.PLAYING, session.publishedState)
     }
 
     // --- rule 1: a superseded loop must not publish ---

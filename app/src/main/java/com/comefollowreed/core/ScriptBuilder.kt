@@ -86,14 +86,25 @@ object ScriptBuilder {
         // Opening: title + date range gives the listener context.
         add(lesson.title, isScripture = false)
 
-        // Track full-chapter citations already played (across entire lesson).
-        val playedChapters = mutableSetOf<String>()
-
+        // Track full-chapter citations already played WITHIN THE CURRENT SECTION.
+        //
+        // Reset per section on purpose. This used to span the whole lesson, so a
+        // chapter cited in two sections was read only the first time - the second
+        // section produced no announcement and no verses at all. That is the
+        // "citations are missing entirely" symptom: the reference never reached the
+        // script, so it was not merely deferred to the end.
+        //
+        // Deduping exists to stop one section reading the same chapter twice, which
+        // is all deferredCitations already does. A later section citing it again is
+        // a new reference in a new h3 and must be read.
         // Process each section individually. ONLY WHOLE-CHAPTER citations defer to
         // the end of each <h3> section - one Section is one heading, so this is
-        // "just before the next heading" - and each chapter is played once per
-        // lesson. Citations naming specific verses are spliced inline instead.
+        // "just before the next heading". Citations naming specific verses are
+        // spliced inline instead.
         for (section in lesson.sections) {
+            // Per section: see the note at the declaration of playedChapters.
+            val playedChapters = mutableSetOf<String>()
+
             add(section.heading, isScripture = false)
 
             // Introduction sections: read prose only. Every parenthetical

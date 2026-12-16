@@ -336,6 +336,39 @@ class ScriptBuilderTest {
     }
 
     @Test
+    fun `a whole chapter cited in two sections is read in both`() {
+        // playedChapters persists across sections, so the second section's
+        // whole-chapter citation is dropped entirely - no announcement, no verses.
+        // That is the "citations are missing" symptom: the reference never reaches
+        // the script at all, so it is not merely deferred.
+        //
+        // Deduping is meant to stop the SAME section repeating a chapter, not to
+        // stop a later section from citing it again. Each section is a separate
+        // h3 in the lesson and the listener has no way to know it was skipped.
+        val clips = ScriptBuilder.build(
+            lesson(
+                "Monday" to "Consider Isaiah 7 this week.",
+                "Tuesday" to "Also consider Isaiah 7 again.",
+            ),
+        ) { listOf("Chapter text.") }
+
+        val texts = clips.map { it.text }
+        val announcements = texts.count { it == "Read Isaiah chapter 7." }
+        assertEquals(
+            "each section citing the chapter should announce it, got $texts",
+            2,
+            announcements,
+        )
+
+        val chapterReads = texts.count { it == "Chapter text." }
+        assertEquals(
+            "each section citing the chapter should read it, got $texts",
+            2,
+            chapterReads,
+        )
+    }
+
+    @Test
     fun `verse clips carry a citation identifying the book`() {
         val clips = ScriptBuilder.build(
             lesson("Sunday" to "Consider Isaiah 7:11-14 this week."),
