@@ -12,8 +12,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Drives clip-by-clip playback through an [AudioTrack], with resume support.
@@ -116,12 +118,24 @@ class PlaybackController(
         synthesize: (String) -> FloatArray,
         scope: CoroutineScope,
     ) {
-        // Cancel any existing playback job and release its audio track BEFORE
-        // starting fresh. Without this, the old coroutine may still hold the
-        // mutex, causing the new coroutine to block forever.
+        // Cancel the previous loop and RELEASE ITS TRACK before launching a
+        // replacement.
+        //
+        // Cancelling alone is not enough, and this is why skip and seek did nothing.
+        // The old loop is inside playSamples, which holds `mutex` for the whole clip
+        // and sleeps in 30ms polls. cancel() does not stop it: it only takes effect
+        // at a suspension point, and Thread.sleep is not one. So the old loop keeps
+        // the lock while the new loop blocks on mutex.withLock - and because the new
+        // loop is launched on the same scope, nothing ever releases it. The seek
+        // appeared to be accepted (state went RENDERING, the UI moved) and then hung.
+        //
+        // Nulling audioTrack is what actually breaks the old loop: playSamples drains
+        // with `while (audioTrack === track)`, so it exits its poll loop, returns
+        // from playFrom, and its finally releases the mutex.
         val oldTrack = audioTrack
         audioTrack = null
-        playbackJob?.cancel()
+        val oldJob = playbackJob
+        oldJob?.cancel()
         if (oldTrack != null) {
             runCatching { oldTrack.stop() }
             runCatching { oldTrack.release() }
@@ -149,6 +163,18 @@ class PlaybackController(
         _state.value = State.RENDERING
 
         playbackJob = scope.launch(Dispatchers.IO) {
+            // Wait for the outgoing loop to let go of the mutex before contending
+            // for it. Without this the new loop queues behind a lock the old loop
+            // only releases when its poll condition fails, which is the hang a seek
+            // hit: cancelling does not stop a loop blocked in Thread.sleep.
+            //
+            // Bounded so a wedged loop cannot stall every later seek. On timeout we
+            // proceed anyway and let withLock queue - the old loop is stale by
+            // generation, so whatever it publishes is fenced off.
+            if (oldJob != null && oldJob.isActive) {
+                withTimeoutOrNull(OLD_LOOP_EXIT_MS.milliseconds) { oldJob.join() }
+            }
+
             mutex.withLock {
                 try {
                     playFrom(startIndex, synthesize, gen)
@@ -431,6 +457,15 @@ class PlaybackController(
 
         /** How often to re-check the paused flag while the track is not advancing. */
         private const val PAUSE_POLL_MS = 100L
+
+        /**
+         * How long a new loop waits for the outgoing one to release the mutex.
+         *
+         * The outgoing loop polls in 30ms steps, so it should let go almost at
+         * once. The bound is a backstop against a wedged loop stalling every later
+         * seek, not an expected wait.
+         */
+        private const val OLD_LOOP_EXIT_MS = 2_000L
 
         /**
          * Per-week resume positions, keyed as "resume_week_<weekId>".

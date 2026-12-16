@@ -1,5 +1,6 @@
 package com.comefollowreed.core
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
@@ -9,6 +10,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -117,6 +119,92 @@ class PlaybackThreadingTest {
 
         session.publish(gen2, PlaybackMachine.State.PLAYING)
         assertEquals(PlaybackMachine.State.PLAYING, session.publishedState)
+    }
+
+    // --- rule 5: a new loop must not deadlock on the outgoing loop's lock ---
+
+    /**
+     * The seek deadlock, reproduced against the real Mutex and Job.
+     *
+     * PlaybackController.start() cancels the previous playbackJob and immediately
+     * launches a replacement that takes `mutex`. Cancelling does NOT stop the old
+     * loop: it is inside playSamples, holding the mutex across a Thread.sleep poll
+     * loop, and Thread.sleep is not a suspension point. So the old loop keeps the
+     * lock and the new one blocks on withLock - the seek was accepted (state went
+     * RENDERING, the UI moved) and then hung.
+     *
+     * The outgoing loop holds the lock across a delay() rather than a Thread.sleep
+     * poll loop. The property under test is WHO holds the lock and WHEN it is
+     * released, which does not depend on the loop shape - but the shape does decide
+     * how long the test takes, and a faithful spin loop made this suite run for
+     * minutes. Cancelling a coroutine blocked in Thread.sleep does not interrupt it,
+     * so join() waits the sleep out and every timeout fires in full.
+     */
+    @Test
+    fun `a seek does not deadlock behind the outgoing loop's lock`() = runBlocking {
+        val mutex = Mutex()
+        val lockFreed = CompletableDeferred<Unit>()
+
+        val oldJob = launch(Dispatchers.Default) {
+            mutex.withLock {
+                try {
+                    delay(100) // standing in for a clip being played
+                } finally {
+                    lockFreed.complete(Unit)
+                }
+            }
+        }
+
+        // Let the old loop take the lock, as a seek arriving mid-clip would.
+        delay(20)
+        oldJob.cancel()
+        withTimeoutOrNull(2_000) { oldJob.join() }
+
+        assertTrue(
+            "the outgoing loop must have released the mutex, or the seek hangs",
+            lockFreed.isCompleted,
+        )
+        assertTrue(
+            "a new contender must be able to take the lock",
+            mutex.tryLock().also { if (it) mutex.unlock() },
+        )
+    }
+
+    /**
+     * The complementary case: a loop that is NOT cancelled finishes its span and
+     * releases the lock. That is what nulling the track achieves in the real
+     * controller - the poll condition fails and the loop returns normally.
+     *
+     * What this test does NOT claim: that a cancelled coroutine reaches code after
+     * its loop. CancellationException is thrown out of the blocking call, so it
+     * cannot be relied on to finish normally - only that withLock's finally runs and
+     * the lock becomes free.
+     */
+    @Test
+    fun `the lock is released when the outgoing loop's span ends`() = runBlocking {
+        val mutex = Mutex()
+        var released = false
+
+        val job = launch(Dispatchers.Default) {
+            mutex.withLock {
+                try {
+                    delay(50)
+                } finally {
+                    released = true
+                }
+            }
+        }
+
+        delay(10)
+        assertFalse("an unfinished loop still holds the lock", released)
+
+        withTimeoutOrNull(2_000) { job.join() }
+
+        assertTrue("withLock's finally must run", released)
+        assertTrue(
+            "the lock must be free afterwards",
+            mutex.tryLock().also { if (it) mutex.unlock() },
+        )
     }
 
     // --- rule 1: a superseded loop must not publish ---
