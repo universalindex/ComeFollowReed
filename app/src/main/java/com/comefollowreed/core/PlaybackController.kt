@@ -51,17 +51,19 @@ class PlaybackController(
     private val mutex = Mutex()
 
     /**
-     * Monotonically increasing generation ID - the single source of truth for
-     * "is this loop still current". start() and stop() increment it; playFrom()
-     * and the audio drain loop capture it and bail the moment it changes.
+     * The state machine, extracted so its transitions can be unit tested without
+     * an AudioTrack or a device. See [PlaybackMachine] for what moved and why.
      *
-     * This replaces a separate `stopped` boolean that was checked alongside it.
-     * The two overlapped completely, and the boolean was the weaker signal: it
-     * could not distinguish "stopped" from "restarted", so a fast
-     * stop-then-play could leave a stale loop reading a fresh `false`.
+     * The flows below remain the public surface; [machine] is the authority.
      */
-    @Volatile
-    private var generation = 0
+    private val machine = PlaybackMachine()
+
+    // The generation counter lives on [machine]. It replaced a separate `stopped`
+    // boolean that was checked alongside it; the two overlapped completely, and the
+    // boolean was the weaker signal - it could not distinguish "stopped" from
+    // "restarted", so a fast stop-then-play could leave a stale loop reading a
+    // fresh `false`. Kept on the machine so the fencing rule is testable, and read
+    // through machine.isCurrent() rather than compared directly here.
 
     /** The clips to play (text + whether they're scripture). */
     private var clips: List<ScriptBuilder.Clip> = emptyList()
@@ -99,12 +101,13 @@ class PlaybackController(
         }
 
         this.clips = clips
+
+        // The machine owns the generation bump and the RENDERING transition. It
+        // returns the generation this call's loop must run under; there used to be
+        // a second increment above this one whose value was never read.
+        val gen = machine.start(clips.size, startIndex)
         _totalClips.value = clips.size
-        _currentIndex.value = startIndex
-        // Single bump: invalidates any running playFrom loop and is the generation
-        // this call's loop checks against. There used to be a second increment
-        // above, immediately followed by this one, whose value was never read.
-        val gen = ++generation
+        _currentIndex.value = machine.currentIndex
         _state.value = State.RENDERING
 
         playbackJob = scope.launch(Dispatchers.IO) {
@@ -131,15 +134,15 @@ class PlaybackController(
         var i = startIndex
         while (i < clips.size) {
             // Bail if a newer seekTo/start has superseded this loop.
-            if (gen != generation) return
+            if (machine.shouldAbort(gen)) return
 
             // Wait rather than starting the next clip while paused. Without this,
             // pausing near the end of a clip let the loop run on and set PLAYING
             // again, snapping the UI back to the pause button.
-            while (_state.value == State.PAUSED && gen == generation) {
+            while (machine.shouldWaitForResume(gen)) {
                 Thread.sleep(PAUSE_POLL_MS)
             }
-            if (gen != generation) return
+            if (machine.shouldAbort(gen)) return
 
             val clip = clips[i]
             _currentIndex.value = i
@@ -148,6 +151,7 @@ class PlaybackController(
             // index: a changed script shifts indices, and index-keyed audio then
             // replays the old script's words at the new positions.
             val samples = audioStore.readClip(weekId, clip.text, sid) ?: run {
+                machine.beginRendering()
                 _state.value = State.RENDERING
                 val pcm = synthesize(clip.text)
                 audioStore.writeClip(weekId, clip.text, pcm, sid)
@@ -158,7 +162,7 @@ class PlaybackController(
             // not advance: the top of the loop waits for resume and then plays
             // this same clip. The second pass is cheap because the PCM was just
             // written to cache.
-            if (_state.value == State.PAUSED) {
+            if (machine.shouldReplayCurrentClip()) {
                 Thread.sleep(PAUSE_POLL_MS)
                 continue
             }
@@ -168,12 +172,14 @@ class PlaybackController(
                 continue
             }
 
+            machine.beginClip(i)
             _state.value = State.PLAYING
             playSamples(samples)
 
             onClipFinished?.invoke(i)
             i++
         }
+        machine.finishIfNotPaused()
         _state.value = State.STOPPED
     }
 
@@ -232,18 +238,24 @@ class PlaybackController(
     }
 
     fun pause() {
+        // The machine decides whether pausing is legal; the track is told only
+        // when the state actually moved. Pausing a stopped controller used to
+        // strand it in PAUSED with nothing to resume.
+        val before = machine.state
+        machine.pause()
+        if (machine.state == before) return
         _state.value = State.PAUSED
         runCatching { audioTrack?.pause() }
     }
 
     fun resume(scope: CoroutineScope) {
-        if (_state.value != State.PAUSED) return
+        if (!machine.resume()) return
         runCatching { audioTrack?.play() }
         _state.value = State.PLAYING
     }
 
     fun stop() {
-        generation++
+        machine.stop()
         playbackJob?.cancel()
         releaseTrack()
         _state.value = State.STOPPED
