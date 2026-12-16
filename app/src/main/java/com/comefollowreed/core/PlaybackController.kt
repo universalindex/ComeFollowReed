@@ -87,8 +87,6 @@ class PlaybackController(
         synthesize: (String) -> FloatArray,
         scope: CoroutineScope,
     ) {
-        android.util.Log.w("PlaybackController", "start() called: startIndex=$startIndex clips=${clips.size} existingJob=${playbackJob?.isActive}")
-
         // Cancel any existing playback job and release its audio track BEFORE
         // starting fresh. Without this, the old coroutine may still hold the
         // mutex, causing the new coroutine to block forever.
@@ -126,7 +124,6 @@ class PlaybackController(
     }
 
     private fun playFrom(startIndex: Int, synthesize: (String) -> FloatArray, gen: Int) {
-        android.util.Log.w("PlaybackController", "playFrom: startIndex=$startIndex gen=$gen clips.size=${clips.size}")
 
         // Explicit index rather than `for (i in ...)`: a pause that arrives during
         // synthesis has to re-run the current clip once playback resumes, which a
@@ -181,7 +178,6 @@ class PlaybackController(
     }
 
     private fun playSamples(samples: FloatArray) {
-        android.util.Log.w("PlaybackController", "playSamples: ${samples.size} samples (${samples.size * 1000L / 24000}ms)")
         val pcmBytes = floatToPcm16(samples)
 
         // Use MODE_STATIC for whole-clip playback: the buffer is written once

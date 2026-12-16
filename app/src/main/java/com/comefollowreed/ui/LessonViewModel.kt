@@ -357,7 +357,29 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     private var playbackCollectJobs = mutableListOf<kotlinx.coroutines.Job>()
 
     fun play() {
-        val controller = createController() ?: return
+        // Stop whatever is already playing BEFORE building a replacement.
+        //
+        // createController() always constructs a fresh instance, and each
+        // PlaybackController owns its own generation counter, mutex and
+        // AudioTrack. The generation check inside playFrom only fences loops of
+        // the SAME controller, so a second controller ran its loop in parallel and
+        // wrote to a second AudioTrack - the lesson played twice at once. Pause
+        // then silenced only one of them, because attachController had repointed
+        // activeController at the new one.
+        //
+        // Stopping first is deliberate rather than caching the controller: see
+        // createController()'s KDoc for why a cached controller was removed, and
+        // do not reintroduce it here.
+        // Build first, so a missing engine cannot tear down live playback and
+        // leave the user with silence and no explanation. Construction is cheap
+        // relative to audio and does not reintroduce the dual-play bug: the old
+        // controller is stopped below, before either loop runs.
+        val controller = createController() ?: run {
+            _error.value = "No text-to-speech engine available on this device."
+            return
+        }
+
+        activeController?.stop()
         attachController(controller)
         controller.start(
             clips = _clips.value,
@@ -384,6 +406,17 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
      * ever disagreeing.
      */
     private fun attachController(controller: PlaybackController) {
+        // If an outgoing controller is still alive, its loop is still writing to
+        // its own AudioTrack and this method cannot stop it - the callers own
+        // that. Log it loudly rather than silently repointing, so a future leak
+        // shows up in a bug report instead of as two overlapping audio streams.
+        if (activeController != null) {
+            Log.w(
+                "LessonViewModel",
+                "attachController: replacing a live controller; it was not stopped first",
+            )
+        }
+
         // Cancel previous collectors to avoid duplicate/nested updates.
         cancelPlaybackCollectors()
 
@@ -492,7 +525,17 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     fun seekTo(index: Int) {
         if (index !in 0 until _totalClips.value) return
         updateClipTextFor(index)
-        val controller = createController() ?: return
+        // Build first so a missing engine cannot stop playback and return
+        // silently. See play().
+        val controller = createController() ?: run {
+            _error.value = "No text-to-speech engine available on this device."
+            return
+        }
+
+        // Same reasoning as play(): the outgoing controller has its own
+        // AudioTrack and generation counter, so leaving it running would play a
+        // second stream while the seek target played. See play().
+        activeController?.stop()
         // Attach BEFORE seeking. Without this the ViewModel listens to nothing:
         // pause() drove a controller whose state no one observed, the UI never
         // learned the clip had moved, and the notification stopped tracking

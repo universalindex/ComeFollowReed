@@ -1,247 +1,232 @@
-# Implementation Plan: Correctness + Refactor Pass
+# Playback correctness: plan
 
-## Context
+## Status
 
-Baseline verified: `app:testDebugUnitTest` → **43 passed, 0 failed**. Working tree has one
-unrelated uncommitted change (`app/build.gradle.kts`, release signing config) which I will
-leave alone and not commit.
+Committed this session, none verified on a device:
 
-Method agreed with user: **one fix per commit**, each preceded by `testDebugUnitTest` +
-`assembleDebug`. Any single commit can be reverted with `git revert` without disturbing the rest.
+- `c7e316d` audio cache keyed by text (was index); cache-status UI; progress broadcast
+- `ec50da2` prepareAll no longer latches if the service fails to start
+- `5c26e86` stale prepare state; leaked collectors
+- `73a5471` seek re-attaches the controller; whole-chapter no longer announced twice
+- `b3e28ad` **script cache format bumped to v4** — the fix for the double read
+- *(this commit)* stop the outgoing controller; remove debug logs
 
-Ordering rationale: pure-logic fixes first (cheapest to verify, no UI risk), then the state
-refactor (biggest win, highest risk), then UI, then dead-code removal last so the diff of the
-risky work stays small and reviewable.
+109 unit tests pass.
 
----
+## Confirmed by user: the intended citation split is correct
 
-## Phase 1 — Data-corruption and silent-wrong-behavior bugs
+- Whole **chapter** → plays at the **end of the section**
+- Specific **verses** → splice **inline**, mid-prose
 
-### T1. Atomic clip writes + fix gain inconsistency  *(bug #1, #5)*
-`core/AudioStore.kt`, `core/PlaybackController.kt`
-
-- Rename `FloatArray24Bit` → `floatToPcm16Bytes` and `Pcm16ToFloat` → `pcm16BytesToFloat`
-  (they are 16-bit; the current name is actively wrong).
-- **Gain:** apply `gain = 0.7f` exactly once, at write time in `AudioStore`, and delete the
-  gain from `PlaybackController.floatToPcm16`. Today a clip played from memory is ducked 3 dB
-  but the same clip read back from disk is not, so loudness changes on restart.
-- **Atomicity:** `writeClip` writes to `clip_NNNN.pcm.tmp` then `renameTo()` over the final
-  path. `PlaybackService`/`PrepareService` can currently write the same path concurrently
-  (prepareAll during playback); a torn `.pcm` is read back as a valid clip forever.
-- Guard `renameTo` failure (returns false on some filesystems) with a copy fallback.
-
-### T2. Cache-key correctness: engine tag + sample rate  *(bug #4)*
-`core/TtsEngine.kt`, `core/AudioStore.kt`, `ui/LessonViewModel.kt`
-
-- Add `val cacheTag: String` to `TtsEngine`; each engine returns its own tag.
-- Delete the `when { tts is MlKitTts -> "mlkit" else -> "kitten" }` guess in
-  `getOrCreateController()`.
-- Include sample rate in the `AudioStore` week-directory key so a rate change invalidates
-  stale clips instead of replaying them at the wrong speed.
-- Single source of truth for sample rate: read `engine.sampleRate` instead of the hardcoded
-  `24000` duplicated in `LessonViewModel` and `PrepareService`.
-
-### T3. Fix clip-cache losing the citation  *(bug #8)*
-`ui/LessonViewModel.kt`
-
-`deserializeClips` constructs `Clip(index, text, isScripture, null)` — the citation is dropped,
-so on a warm cache the citation banner is blank and scripture clips look like prose. Serialize
-and restore the full citation (path/chapter/verses/displayName), not just the display name.
-Add a unit test for the serialize/deserialize round trip.
-
-### T4. `PrepareService` notification-ID collision  *(bug #6)*
-`service/PrepareService.kt`
-
-`notificationIdFor(weekId) = weekId.hashCode()` collides; one week's progress silently replaces
-another's and `handleStop` for one cancels both. Use a stable, collision-free mapping
-(incrementing id per weekId held in a map).
-
-### T5. Real JSON in `AudioStore` meta  *(polish #14)*
-`core/AudioStore.kt`
-
-Replace hand-built JSON + `Regex("\"clipCount\":(\\d+)")` parsing with `org.json`
-(already on the Android classpath). Bump the meta file name so old hand-rolled files are not
-mis-parsed.
+That is intended design, not a defect to redesign. The earlier "Task 5 — decide what to
+do about the deferral design" is closed.
 
 ---
 
-## Phase 2 — TTS engine layer
+## Task 0 — Double read: the script cache was never invalidated
 
-### T6. `MlKitTts`: hoist voice lookup, gate debug logging  *(bug #3, polish #20)*
-`core/MlKitTts.kt`
+**Top priority. Supersedes the "stale build" theory below.**
 
-- `runBlocking { client.getSupportedVoices(Locale.US) }` currently runs on **every**
-  `synthesizeWithVoice` call just to resolve one voice name. Resolve once in `create()` and
-  cache.
-- ~60 lines of `Log.w` dumps of constructor signatures and the **full text being spoken** run
-  on every clip. Gate all diagnostic logging behind `BuildConfig.DEBUG`; keep the reflection
-  itself (genuinely needed for the alpha SDK's `$default` bridge incompatibility).
-- Keep the 16-bit/24 kHz format assumption but document it as an explicit, single
-  `KNOWN_FORMAT` constant rather than a comment, and log one warning at init rather than per call.
+### Root cause
 
-### T7. Wire up or delete `KokoroTts`  *(polish #15)* — **needs your decision**
-`core/KokoroTts.kt`, `ui/LessonViewModel.kt`, `README.md`
+`ClipSerializer.FORMAT` was still `cfmc-clips-v3` after `73a5471` changed the clip list.
+That commit removed the inline whole-chapter announcement, which changes both the count
+and the order of clips — but the format string was never bumped. The cache is keyed only
+on `weekId` and replayed **verbatim**, so the old v3 script — with its duplicate
+announcement — was served straight from disk.
 
-`KokoroTts` is 479 lines and **nothing constructs it** — `createTtsEngine()` only tries ML Kit
-then Kitten. The README's engine table advertises Kokoro as a selectable option.
-Three options; I need you to pick (see open questions):
-- (a) Wire it into the engine picker as a third option (matches README).
-- (b) Delete the file + README row (smallest APK, least code).
-- (c) Leave the code, fix the README to stop advertising it.
+The file's own KDoc states the rule that was broken:
 
-Note: `assets/kokoro` does **not** exist on disk (only `assets/kitten`), so (a) would require
-downloading ~150 MB of model assets — likely not what you want right now.
+> The version must be bumped whenever the clip list's ORDER or CONTENT changes, not only
+> when the encoding does.
 
-### T8. Deduplicate sherpa asset copying  *(polish #16)*
-`core/SherpaAssets.kt` (new), `core/KittenTts.kt`, `core/KokoroTts.kt`
+### Fix applied — `b3e28ad`
 
-`copyAssetsRecursively` + marker-file check + sanity loop are duplicated verbatim between
-Kitten and Kokoro, including the same "assetManager.list() returns empty not null" comment.
-Extract one helper taking `(context, assetDir, requiredFiles)`.
+`FORMAT` bumped to `cfmc-clips-v4`, committed separately so the change is visible in
+history on its own. 109 tests pass.
 
----
+### What the user's clear-storage test establishes
 
-## Phase 3 — Playback and service state
+Clearing cache/storage and reinstalling removed the double read. That **confirms the
+cache was the cause** — the v3 blob was being replayed.
 
-### T9. Remove the 50 ms main-thread sleep in `seekTo`  *(refactor #13)*
-`core/PlaybackController.kt`
+It also shows the format check itself works: `deserialize` returns `emptyList()` on a
+format mismatch, and the caller guards on `isNotEmpty()`, so a mismatched blob falls
+through to a rebuild rather than being mis-parsed. The failure was solely that I never
+bumped the version.
 
-`seekTo` calls `Thread.sleep(50)` on the caller's thread, which is the **main dispatcher** —
-the UI stalls 50 ms on every skip. The sleep was compensating for a stale `audioTrack` race that
-the generation counter + explicit null already fix. Delete it. Also remove the dead
-`generation++` in `start()` (immediately followed by `val gen = ++generation`).
+### Still unconfirmed
 
-### T10. Collapse `PlaybackController`'s duplicate stop signals  *(polish)*
-`core/PlaybackController.kt`
+- **Second-read behaviour** — whether the first play through a freshly built script is
+  clean end to end. The user cannot confirm this for a while, so it stays open.
+- **Verse splicing inline vs whole-chapter deferral** on a real lesson. Unit tests cover
+  both rules; a real lesson has not been verified since the fix.
 
-`stopped` and `generation` overlap; the file's own comment says generation "eliminates the need
-for fragile stopped flag timing" but `stopped` is still checked in two places. Finish the job:
-generation is the single source of truth.
+These are the first two items in Task 5 and should be checked before any further work.
 
-### T11. Unify notification updates; kill the pause/resume feedback loop  *(bug #9, #10)*
-`service/PlaybackService.kt`, `ui/LessonViewModel.kt`
+### The process failure behind it
 
-- `PlaybackService.updatePlaybackInfo()` has **zero callers**, and
-  `LessonViewModel.updatePlaybackServiceNotification()` also has zero callers. The ViewModel
-  works around this by re-sending `ACTION_START` per clip, which re-runs `startForeground()` and
-  re-acquires the wake lock every clip — the "notification jitter" in the comments.
-- `PlaybackService.listener` is a `companion object var` holding an Activity-scoped ViewModel:
-  leaks across config change/restart, and `resetForNewWeek()` has to manually null it.
-- Fix: make `MediaSession.Callback` the **only** command channel, forward to a single
-  app-scoped player handle, and let the service observe a `StateFlow` for notification content
-  instead of receiving intent extras. Delete the static listener, the `ACTION_PAUSE`/`ACTION_RESUME`
-  loop, and `updatePlaybackServiceNotification()`.
-- This is the highest-risk commit in the plan — it is user-visible (lock screen + notification).
-  Doing it as its own commit keeps it isolatable.
+I changed clip-list behaviour three times this session and bumped the format once. Two
+earlier commits (`bb55bc9`, `6830be7`) changed stripping rules that also reorder clips,
+and neither bumped it. The rule is documented and I still missed it, because nothing
+enforces it. Task 6 addresses that.
 
 ---
 
-## Phase 4 — ViewModel / state refactor
+## The stale-build theory was wrong — kept for the record
 
-### T12. Collapse the mirrored playback state  *(refactor #11)*
-`ui/LessonViewModel.kt`, `core/PlaybackController.kt`
+```
+APK built:         2026-12-16 00:10:55
+73a5471 committed: 2026-12-16 00:13
+```
 
-13 `MutableStateFlow`s, 8 of which merely mirror `PlaybackController`. Replace with one
-`PlaybackUiState` data class exposed via `stateIn(viewModelScope, ...)`. This deletes
-`playbackCollectJobs` and its manual cancel logic (~80 lines) and removes the "forgot to cancel a
-collector" bug class. The UI reads `playbackState.currentIndex` etc. instead of 8 separate flows.
-
-### T13. Collapse the five near-identical seek methods  *(refactor #12)*
-`ui/LessonViewModel.kt`
-
-`skipNext`/`skipPrevious`/`skipToStart`/`skipToEnd`/`seekTo` are five copies of the same six
-lines. One private `seekTo(index)` with a real bounds check; the other four become one-liners.
-`skipToEnd`'s `coerceAtLeast(0)` fake-bounds-check becomes correct for free.
-
-### T14. Delete unreachable `Phase` values  *(polish #19)*
-`ui/LessonViewModel.kt`, `MainActivity.kt`
-
-`Phase.SYNTHESIZING` and `Phase.PLAYING` are never assigned anywhere, yet `MainActivity` has two
-branches and two status strings for them. Remove both.
+The timestamp gap was real but irrelevant: the app was serving a cached script, not old
+code. I stated the double-read fix as done on the strength of unit tests alone and then
+inferred the build was stale when the symptom persisted. That inference was wrong, and
+the cache was the obvious suspect I had already ruled out in my head.
 
 ---
 
-## Phase 5 — UI
+## Task 1 — Two controllers playing at once — FIXED (this commit)
 
-### T15. `AudioPanel`: stop passing 22 parameters  *(refactor #17)*
-`MainActivity.kt`
+Symptom: pressing play produced **two simultaneous copies** of the audio; pause
+silenced only one.
 
-Pass the view state (post-T12 it is one object) instead of 22 positional args. Also fixes
-`engineName = viewModel.engineName.collectAsState().value` at line ~160, which is called inside
-an argument list rather than at the top of the composable.
+### Root cause (traced, not guessed)
 
-### T16. Replace WebView URL polling with the platform callback  *(polish #18)*
-`MainActivity.kt`
+`LessonViewModel.play()` calls `createController()`, which **always constructs a fresh
+instance** — and nothing stops the previous one:
 
-`SwipeableWebView.startUrlPolling()` polls `webView.url` every 1 s on an unstructured
-`CoroutineScope(Dispatchers.Main)` that only stops via `onRelease` (leaks if the activity is
-killed). `WebViewClient.doUpdateVisitedHistory` already delivers URL changes. Replace the poller.
+```kotlin
+fun play() {
+    val controller = createController() ?: return   // new instance, old one still running
+    attachController(controller)
+    controller.start(...)
+    startPlaybackService()
+}
+```
 
-### T17. Defer `POST_NOTIFICATIONS` request  *(polish)*
-`MainActivity.kt`
+`PlaybackController` owns its own `generation` counter, its own `mutex` and its own
+`AudioTrack`. The generation check (`if (gen != generation) return`) only stops a loop
+*within the same controller*. A second controller has an independent counter, so its
+loop runs in parallel and writes to a second `AudioTrack`.
 
-Currently prompts on launch before the user knows why. Request on first Play instead.
+That also explains the pause observation exactly: `pause()` acts on `activeController`,
+which `attachController` has just repointed at the NEW controller. The old one keeps
+playing — so pause silences one of the two.
 
----
+### Why it is reachable
 
-## Phase 6 — Small cleanups
+The play button renders in the `else` branch, i.e. whenever state is not
+`PLAYING`/`RENDERING`/`PAUSED`. `State.STOPPED` and `State.IDLE` both land there, so
+anything that leaves the state at STOPPED — a finished lesson, a stop, an error — leaves
+the button live while a controller may still exist. `onPlayPause()` from the
+notification/lock screen routes to `pause()`/`resume()`, not `play()`, so the duplicate
+comes from the button being pressed while a controller is still alive.
 
-### T18. `ChapterCache`: drop the vestigial `chapter` parameter  *(polish)*
-`core/ChapterCache.kt`, `ui/LessonViewModel.kt`, test
+### Fix applied — option 2, not the plan's preferred option 1
 
-The `chapter: Int` param is **always passed `0`** — the chapter is already baked into the
-`path`-derived filename. The class is also used for three unrelated things (lesson HTML, chapter
-HTML, serialized clips). Simplify the signature to a single string key.
-**Note:** this changes `ChapterCacheTest` (4 tests call `get/put/contains` with `(path, chapter)`);
-I will update the tests to match, keeping their intent identical.
+The plan preferred reusing the existing controller. That was wrong, and the reason is
+in the codebase: `createController()`'s KDoc records that it **used to** cache the
+controller and was changed deliberately, because every caller discarded the cache and
+left the field pointing at a superseded controller while `pause()`/`resume()`/`stop()`
+read that field. Option 1 reintroduces exactly the bug that was already fixed.
 
-### T19. Move resume-prefs constants to where the prefs are used  *(polish)*
-`core/PlaybackController.kt`, `ui/LessonViewModel.kt`
+So option 2 is implemented instead:
 
-`PREF_RESUME_INDEX`/`PREF_RESUME_WEEK` live on `PlaybackController` but all prefs logic is in the
-ViewModel. Move them.
+- `play()` and `seekTo()` call `activeController?.stop()` before building a replacement.
+- `attachController` logs when it replaces a live controller, so a future leak is
+  visible in a bug report rather than as overlapping audio.
 
-### T20. Fix "Clear All Cached Audio" re-fetching everything  *(polish)*
-`ui/LessonViewModel.kt`
+`seekTo` had the same flaw and is fixed with it.
 
-`clearAllAudio()` wipes audio then immediately calls `prepare()`, which re-fetches lesson HTML
-and chapters from the network — probably not what "clear cached audio" means. Clear audio only.
+### Verification — pending on device
 
-### T21. README accuracy  *(docs)*
-`README.md`
-
-Correct the TTS engine table to match reality (after T7's decision), and refresh the file tree /
-data-flow diagram for whatever T12 and T18 change.
-
----
-
-## Verification (after every commit)
-
-1. `gradle_build("app:testDebugUnitTest")` — must stay at ≥43 passing.
-2. `gradle_build("app:assembleDebug")` — must compile.
-3. `git commit` with a message naming the issue fixed.
-
-I will **not** run the app on a device unless you ask; the UI-risky commits (T11, T12, T15, T16)
-are flagged above so you can test those specifically.
+Press play twice (fast double-tap, and play → stop → play). Exactly one stream. Pause
+silences all of it. See Task 5.
 
 ---
 
-## Open questions (answer whenever, I'll proceed on the rest)
+## Task 2 — Give PlaybackController a test seam
 
-1. **T7 — Kokoro:** wire it up, delete it, or just fix the README? (Assets aren't on disk, so
-   wiring it up needs a ~150 MB download.)
-2. **T11 scope:** the notification rewrite is the riskiest change here. Do you want the full
-   single-channel design, or the minimal version (just call `updatePlaybackInfo` directly and
-   delete the dead method) now, with the full rewrite later?
-3. **T6 — ML Kit audio format:** the 16-bit/24 kHz assumption is unverified. I can add a
-   duration-sanity check that logs a loud warning, but confirming it for real needs a device run.
-   Do you have a device with ML Kit GenAI available (Pixel 8+ / Galaxy S25+) I could test on?
+The one component with real concurrency and **zero tests**. Task 1 is the proof of why:
+a two-instance bug is invisible to the current suite and trivial to miss again.
 
-## Notes / things I'd need from you
+`start`/`pause`/`resume`/`stop`/`seekTo` depend on `AudioTrack` and `android.util.Log`.
+Extract the decision logic — which index is next, what state follows which call, how the
+generation counter fences superseded loops — behind an interface drivable without
+Android, and cover:
 
-- **No raw HTML needed for this plan.** It touches no parsing logic — `LessonExtractor`,
-  `CitationParser`, and `ScriptureRepository` are untouched. The existing fixtures
-  (`ot-2026-week01.html`, `scriptures-ot-isa-7.html`, `ot-2026-week03-intro.html`) cover the
-  tests I'm adding.
-- If you later want me to touch `LessonExtractor`'s `div.body-block` intro logic or the
-  `p.verse[data-eng-ref]` selector, that's when I'd want a fresh page capture.
+- two `start()` calls on one controller (only the newer loop survives)
+- pause during synthesis, then resume
+- `seekTo` while playing
+- `stop()` mid-clip
+
+## Task 3 — Remove the leftover debug logs — DONE (this commit)
+
+There were three, not two as the plan said: `start()`, `playFrom()` and `playSamples()`.
+All three removed. `playSamples` fired once per clip and logged the clip duration, so it
+was the noisiest of the three.
+
+## Task 4 — Audit the remaining state transitions
+
+The recurring shape this session is *state set on one path, never cleared or
+re-established on another*. Four instances found; three were mine.
+
+- `PlaybackController`: `RENDERING`/`PLAYING`/`PAUSED`/`STOPPED` plus `generation`;
+  check every early-return leaves state consistent.
+- `PrepareService`: `activeJobs` — a job removed in `finally` while
+  `activeJobs.none { it.value.isActive }` still reports busy.
+- `LessonViewModel`: `_currentClip` vs `_totalClips` after a week switch mid-playback.
+- `LessonViewModel`: every path that sets `activeController` — Task 1 is one of these.
+
+## Task 5 — Device verification (user is the only oracle)
+
+Requires a build carrying the v4 format bump. The user has already confirmed, after
+clearing storage, that the double read is gone — that is the one item closed.
+
+**Blocked on the user, in priority order:**
+
+1. **Second read through a freshly built script** — the user cannot check this for a
+   while. Until it is confirmed, Task 0 is not fully verified and nothing downstream of
+   it should be treated as settled.
+2. **Verse splicing inline vs whole-chapter deferral** on a real lesson. Both rules are
+   covered by unit tests; neither has been confirmed on a real lesson since the fix.
+3. Press play twice → one stream, not two *(validates Task 1)*
+4. Pause silences everything *(validates Task 1)*
+5. Skip advances the audio, not just the number
+6. Progress bar moves; cache status accurate after a fresh install
+
+Items 1 and 2 gate the rest: if either is wrong, the plan needs revisiting before
+Tasks 2-6 are worth doing.
+
+---
+
+## Task 6 — Make the script cache version structural, not remembered
+
+The format check works — it failed only because I did not bump it. So this is not a
+correctness gap in the mechanism, it is a gap in enforcement: the rule lives in a KDoc
+and I broke it twice in one session.
+
+Two options:
+
+1. **Derive the key from the clip list** — hash the serialized clip texts into the cache
+   key, mirroring the audio-cache fix in `c7e316d`. A changed script misses the cache
+   automatically. Makes the class of bug impossible, and uses a pattern already reviewed
+   and working in this codebase.
+2. **Add a test** asserting a script whose clip count changed is not served from a cache
+   written for the old shape, so a missed bump fails CI rather than a device.
+
+Option 1 is preferred and is a small change, but it is worth stating the tradeoff
+plainly: it costs a hash per prepare and makes the cache slightly less inspectable on
+disk. If you would rather keep the explicit version string, option 2 is the honest
+minimum — it does not prevent the mistake, it just makes it loud.
+
+**This is the lowest-priority task in the plan.** Tasks 0, 1 and 5 are the ones that
+affect what you actually hear.
+
+---
+
+## Out of scope
+
+WebView lesson rendering, TTS engine selection / voice loading, `ComeFollowMeSchedule`.
