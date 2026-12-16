@@ -603,9 +603,6 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         val title = _lessonTitle.value.ifEmpty { prepareWeekId }
         val sid = _voiceSid.value
 
-        _isPreparingAll.value = true
-        _prepareProgress.value = 0 to clips.size
-
         // Start the foreground service with clip texts.
         // The service handles re-starts internally (cancels old job for same week).
         val serviceIntent = android.content.Intent(context, com.comefollowreed.service.PrepareService::class.java).apply {
@@ -615,7 +612,19 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
             putExtra(com.comefollowreed.service.PrepareService.EXTRA_CLIP_TEXTS, clips.map { it.text }.toTypedArray())
             putExtra(com.comefollowreed.service.PrepareService.EXTRA_VOICE_SID, sid)
         }
-        context.startForegroundService(serviceIntent)
+
+        val started = runCatching { context.startForegroundService(serviceIntent) }.isSuccess
+        if (!started) {
+            // Starting can fail - Android restricts background foreground-service
+            // starts. The flag is only cleared by a progress broadcast, so leaving
+            // it set here would pin the UI at "preparing" with nothing running.
+            _isPreparingAll.value = false
+            _error.value = "Could not start audio preparation. Try again with the app open."
+            return
+        }
+
+        _isPreparingAll.value = true
+        _prepareProgress.value = 0 to clips.size
     }
 
     // Stopping a prepare run is handled entirely by PrepareService's
