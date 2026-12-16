@@ -228,6 +228,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     private fun resetForNewWeek() {
         activeController?.stop()
         activeController = null
+        cancelPlaybackCollectors()
         // Stop the old playback service to prevent notification jitter.
         stopPlaybackService()
         _clips.value = emptyList()
@@ -236,6 +237,12 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         _currentClip.value = CurrentClip.EMPTY
         _playbackState.value = PlaybackController.State.IDLE
         _error.value = null
+
+        // A prepare may still be running for the week we are leaving. Its progress
+        // broadcasts are now filtered out by week id, so nothing would ever clear
+        // the flag and the new week would open showing a stale progress bar.
+        _isPreparingAll.value = false
+        _prepareProgress.value = 0 to 0
     }
 
     /**
@@ -354,8 +361,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         val startIndex = savedResumeIndex()
 
         // Cancel previous collectors to avoid duplicate/nested updates.
-        playbackCollectJobs.forEach { it.cancel() }
-        playbackCollectJobs.clear()
+        cancelPlaybackCollectors()
 
         // Mirror the controller's StateFlows into the ViewModel's exposed flows.
         //
@@ -451,9 +457,20 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         saveResumeIndex(_currentClip.value.index)
         activeController?.stop()
         activeController = null
+        // Drop the collectors bound to this controller. They are viewModelScope
+        // jobs, so they would otherwise keep mirroring a dead controller's flows
+        // into _playbackState and keep re-posting the notification until the
+        // ViewModel itself is cleared.
+        cancelPlaybackCollectors()
         _playbackState.value = PlaybackController.State.STOPPED
         _phase.value = Phase.READY
         stopPlaybackService()
+    }
+
+    /** Cancel the coroutine jobs that mirror a controller's state into the UI. */
+    private fun cancelPlaybackCollectors() {
+        playbackCollectJobs.forEach { it.cancel() }
+        playbackCollectJobs.clear()
     }
 
     /**
@@ -559,6 +576,10 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
 
         if (finished) {
             _isPreparingAll.value = false
+            // Leave the bar at zero rather than at the last reported fraction. The
+            // panel hides it while preparing, but a stale value would reappear the
+            // moment isPreparingAll is flipped back on.
+            _prepareProgress.value = 0 to 0
             refreshCacheStatus()
             return
         }
@@ -638,9 +659,13 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         audioStore?.clearAll()
         activeController?.stop()
         activeController = null
+        cancelPlaybackCollectors()
         _totalClips.value = 0
         _currentClip.value = CurrentClip.EMPTY
         _playbackState.value = PlaybackController.State.IDLE
+        // The cache is gone, so the panel must stop claiming audio is ready.
+        _cachedClipCount.value = 0
+        _cachedVoiceSids.value = emptyList()
         prepare(_currentDate.value)
     }
 
