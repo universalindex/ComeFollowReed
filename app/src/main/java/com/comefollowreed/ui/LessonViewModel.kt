@@ -380,38 +380,64 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     // Track collector jobs so we can cancel duplicates on repeated play() calls.
     private var playbackCollectJobs = mutableListOf<kotlinx.coroutines.Job>()
 
+    /**
+     * The in-flight build-and-start, cancelled when a newer one begins.
+     *
+     * play() and seekTo() both dispatch to IO to keep engine creation off the main
+     * thread, which makes them concurrent: two rapid taps would otherwise build two
+     * controllers and race to attach one. See play().
+     */
+    private var startJob: kotlinx.coroutines.Job? = null
+
     fun play() {
-        // Stop whatever is already playing BEFORE building a replacement.
-        //
         // createController() always constructs a fresh instance, and each
         // PlaybackController owns its own generation counter, mutex and
         // AudioTrack. The generation check inside playFrom only fences loops of
         // the SAME controller, so a second controller ran its loop in parallel and
         // wrote to a second AudioTrack - the lesson played twice at once. Pause
         // then silenced only one of them, because attachController had repointed
-        // activeController at the new one.
+        // activeController at the new one. Stopping the old one before starting the
+        // new one is what closes that; do not reintroduce a cached controller.
         //
-        // Stopping first is deliberate rather than caching the controller: see
-        // createController()'s KDoc for why a cached controller was removed, and
-        // do not reintroduce it here.
-        // Build first, so a missing engine cannot tear down live playback and
-        // leave the user with silence and no explanation. Construction is cheap
-        // relative to audio and does not reintroduce the dual-play bug: the old
-        // controller is stopped below, before either loop runs.
-        val controller = createController() ?: run {
-            _error.value = "No text-to-speech engine available on this device."
-            return
-        }
+        // On IO because MlKitTts.create blocks on runBlocking - see
+        // createController. On the main thread it raised an ANR that presented as
+        // every control being dead at once.
+        startJob?.cancel()
+        startJob = viewModelScope.launch(Dispatchers.IO) {
+            val controller = createController() ?: run {
+                _error.value = "No text-to-speech engine available on this device."
+                return@launch
+            }
 
-        activeController?.stop()
-        attachController(controller)
-        controller.start(
-            clips = _clips.value,
-            startIndex = savedResumeIndex(),
-            synthesize = { text -> synthesizeClip(text) },
-            scope = viewModelScope,
-        )
-        startPlaybackService()
+            // A newer play/seek cancelled this job while createController was
+            // running. Cancellation is cooperative and createController is a
+            // blocking runBlocking with no suspension points, so it does NOT take
+            // effect until a suspension - which would otherwise land after the
+            // attach below.
+            //
+            // This NARROWS the supersession window rather than closing it: IO is
+            // multi-threaded, so another coroutine can cancel this one and finish
+            // its own attach in the gap between this check and the one below. It
+            // covers the realistic case - a seconds-long blocking engine build -
+            // which is what the ANR was made of.
+            if (coroutineContext[kotlinx.coroutines.Job]?.isCancelled == true) return@launch
+
+            activeController?.stop()
+            // Null the field, not just stop the controller. attachController warns
+            // when it replaces a controller it did not stop, and that warning is
+            // the leak canary - leaving a stopped controller in the field fires it
+            // on every ordinary play, which trains you to ignore the one line that
+            // would catch a real leak.
+            activeController = null
+            attachController(controller)
+            controller.start(
+                clips = _clips.value,
+                startIndex = savedResumeIndex(),
+                synthesize = { text -> synthesizeClip(text) },
+                scope = viewModelScope,
+            )
+            startPlaybackService()
+        }
     }
 
     /**
@@ -522,6 +548,10 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         // rather than the first one. The old code cleared nothing but also
         // saved nothing, so a stopped lesson always restarted at clip 0.
         saveResumeIndex(_currentClip.value.index)
+        // Cancel an in-flight build-and-start. Without this, pressing stop while
+        // the engine was still being created attached and started a controller
+        // afterwards - the lesson began playing after the user stopped it.
+        startJob?.cancel()
         activeController?.stop()
         activeController = null
         // Drop the collectors bound to this controller. They are viewModelScope
@@ -560,30 +590,39 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         // machines with independent counters: the old loop's generation is still
         // current as far as its own machine is concerned. Only sharing one
         // controller makes the generation fence mean anything.
-        val controller = activeController ?: run {
-            val fresh = createController() ?: run {
-                _error.value = "No text-to-speech engine available on this device."
-                return
+        // On IO: when there is no live controller the fresh one needs a TTS engine,
+        // and creating that blocks on runBlocking inside MlKitTts.create. See play().
+        // Shares startJob with play() so a seek cannot race a play.
+        startJob?.cancel()
+        startJob = viewModelScope.launch(Dispatchers.IO) {
+            val controller = activeController ?: run {
+                val fresh = createController() ?: run {
+                    _error.value = "No text-to-speech engine available on this device."
+                    return@launch
+                }
+                // Same supersession check as play(): createController is blocking, so
+                // a cancel that arrived during it is only visible here.
+                if (coroutineContext[kotlinx.coroutines.Job]?.isCancelled == true) {
+                    return@launch
+                }
+                attachController(fresh)
+                fresh
             }
-            attachController(fresh)
-            fresh
+
+            // The controller bounds-checks against ITS OWN clip list, which is not
+            // always the same list _totalClips was read from - a controller built
+            // for a previous script, or clips republished while the controller
+            // survived, both leave them disagreeing. Nothing may be published until
+            // the seek is known to have taken, or the UI shows a clip that is not
+            // playing and the wrong resume position outlives a restart.
+            if (!controller.seekTo(index, { text -> synthesizeClip(text) }, viewModelScope)) {
+                return@launch
+            }
+
+            updateClipTextFor(index)
+            saveResumeIndex(index)
+            startPlaybackService()
         }
-
-        // The controller bounds-checks against ITS OWN clip list, which is not
-        // always the same list _totalClips was read from - a controller built for
-        // a previous script, or clips republished while the controller survived,
-        // both leave them disagreeing. Nothing may be published until the seek is
-        // known to have taken, or the UI shows a clip that is not playing and the
-        // wrong resume position outlives a restart.
-        if (!controller.seekTo(index, { text -> synthesizeClip(text) }, viewModelScope)) return
-
-        // Only now is the position real. Attach BEFORE seeking when this is a
-        // fresh controller: without it the ViewModel listens to nothing, pause()
-        // drove a controller whose state no one observed, and the notification
-        // stopped tracking playback.
-        updateClipTextFor(index)
-        saveResumeIndex(index)
-        startPlaybackService()
     }
 
     // --- Playback Service integration ---
@@ -794,6 +833,18 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
      *
      * Null when no TTS engine could be created (neither ML Kit nor Kitten
      * available). Callers must handle that rather than assume playback works.
+     *
+     * MUST NOT be called on the main thread. The first call creates the TTS engine,
+     * and MlKitTts.create blocks on runBlocking for getSupportedVoices,
+     * checkStatus and - when the voice is not yet on the device - a full voice
+     * download. Called from the main thread that froze the UI long enough for
+     * Android to raise an ANR, which presents as every control being dead at once
+     * rather than as one broken action.
+     *
+     * Both callers (play and seekTo) dispatch to Dispatchers.IO. The synthesize
+     * lambda handed to PlaybackController reaches createTtsEngine too, and is safe
+     * for the same reason: PlaybackController only ever invokes it from its own
+     * launch(Dispatchers.IO), and playFrom never hops back to Main.
      */
     private fun createController(): PlaybackController? {
         val engine = tts ?: createTtsEngine() ?: return null
