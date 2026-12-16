@@ -34,6 +34,15 @@ data class Citation(
     val startIndex: Int,
     /** Character offset just past the end of this citation. */
     val endIndex: Int,
+    /**
+     * Non-null when the reference selects a VERSION of a book rather than the
+     * default text, e.g. "Joseph Smith Translation" -> "jst".
+     *
+     * The JS Translation is not a separate document path - it is pgp/js-m served
+     * with ?version=jst. Without this field a JST reference would fetch the
+     * JS-M History text and quietly read the wrong scripture.
+     */
+    val version: String? = null,
 ) {
     /**
      * The full reference as a reader would write it: "Isaiah 7:11-14",
@@ -121,10 +130,36 @@ private val BOOK_TABLE = listOf(
     BookEntry("Doctrine\\s*and\\s*Covenants|D\\s*&\\s*C|D&C", "dc-testament/dc"),
     // Pearl of Great Price
     BookEntry("Moses", "pgp/moses"), BookEntry("Abraham|Abr", "pgp/abr"),
-    BookEntry("Joseph\\s*Smith[\\u2014-]Matthew|JS[\\u2014-]M", "pgp/js-m"),
+    // JS-M and the JS Translation share the pgp/js-m document; the Translation is
+    // picked with a version query parameter rather than a different path. See the
+    // version handling in findCitations.
+    //
+    // The separator between "Smith" and the book is a dash, an em dash OR a plain
+    // space. It used to be only [\u2014-], so "Joseph Smith Matthew 1:1" - the way
+    // it is actually written in lesson text - did not match this entry. It then
+    // fell through to "Matthew|Matt" and parsed as the GOSPEL OF MATTHEW, reading
+    // the wrong book entirely. A space separator is the common case, not a variant.
+    BookEntry(
+        "Joseph\\s*Smith[\\s\\u2014-]Matthew|JS[\\s\\u2014-]M"
+            // "Joseph Smith Translation" and its abbreviation. The Translation is
+            // written with the same "Joseph Smith" prefix, so it needs its own
+            // alternative rather than relying on the Matthew/History ones.
+            + "|Joseph\\s+Smith\\s+Translation|Joseph\\s+Translation|J\\s*S\\s*T", "pgp/js-m",
+    ),
+    // Joseph Smith-History was missing from the table entirely, so "Joseph Smith
+    // History 1:1" was never recognised as a citation at all. Its path is pgp/js-h.
+    BookEntry("Joseph\\s*Smith[\\s\\u2014-]History|JS[\\s\\u2014-]H", "pgp/js-h"),
 )
 
 private const val ARTICLES_OF_FAITH_PATH = "pgp/a-of-f"
+
+/**
+ * Matches "Joseph Smith Translation" / "JST" - the version selector for the
+ * JS-M document. "Translation" alone is enough to disambiguate, because the
+ * book entry only ever matches "Matthew" or "History" after "Joseph Smith".
+ */
+private val TRANSLATION_PATTERN =
+    Regex("Translation|J\\s*S\\s*T", RegexOption.IGNORE_CASE)
 
 /**
  * Precompiled (entry, regex) pairs - rebuilt regexes on every matchBookAt call was a
@@ -203,6 +238,12 @@ object CitationParser {
             val (entry, digitsStart) = match
             val displayName = text.substring(i, digitsStart).trim()
 
+            // "Joseph Smith Translation" is the JS Translation: same document as
+            // JS-M, different version. Checked before the JS-M entry matches, since
+            // both start "Joseph Smith". Without this the Translation would fetch
+            // and read the History text instead.
+            val version = if (TRANSLATION_PATTERN.containsMatchIn(displayName)) "jst" else null
+
             if (entry.path == ARTICLES_OF_FAITH_PATH) {
                 // Special shape: no chapter, no colon - the number itself is the verse.
                 // Comma handling: a comma continues the list when a digit follows
@@ -210,7 +251,12 @@ object CitationParser {
                 // but NOT when the word is another book ("4, 1 John" -> new citation).
                 val (verses, next) = parseVerseSpec(text, digitsStart)
                 if (verses.isNotEmpty()) {
-                    citations.add(Citation(displayName, entry.path, chapter = 1, verses = verses, startIndex = i, endIndex = next))
+                    citations.add(
+                        Citation(
+                            displayName, entry.path, chapter = 1, verses = verses,
+                            startIndex = i, endIndex = next, version = version,
+                        ),
+                    )
                 }
                 i = next
                 continue
@@ -234,7 +280,12 @@ object CitationParser {
                 // when whitespace/semicolons shift clauseStart past `next`). Such a
                 // citation would crash downstream splicers, so skip it and advance.
                 if (next > clauseStart) {
-                    citations.add(Citation(displayName, entry.path, chapter, verses, startIndex = clauseStart, endIndex = next))
+                    citations.add(
+                        Citation(
+                            displayName, entry.path, chapter, verses,
+                            startIndex = clauseStart, endIndex = next, version = version,
+                        ),
+                    )
                 }
                 // Semicolons may carry whitespace before them ("3:10 ; 4").
                 var k = next

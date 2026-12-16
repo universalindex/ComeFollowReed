@@ -176,6 +176,47 @@ class CitationParserTest {
         assertEquals("1,4", c.verses)
     }
 
+    @Test
+    fun `Joseph Smith History is recognised`() {
+        // JS-H was missing from the book table entirely, so "Joseph Smith History
+        // 1:1" was never a citation at all - no popup, no verses.
+        val c = CitationParser.findCitations("Read Joseph Smith History 1:68.").single()
+        assertEquals("pgp/js-h", c.path)
+        assertEquals(1, c.chapter)
+        assertEquals("68", c.verses)
+        assertNull("JS-H is the default version", c.version)
+    }
+
+    @Test
+    fun `the JS History abbreviation parses`() {
+        val c = CitationParser.findCitations("See JS-H 1:68.").single()
+        assertEquals("pgp/js-h", c.path)
+    }
+
+    @Test
+    fun `the JS Translation selects the jst version`() {
+        // The Translation is the same pgp/js-m document served with ?version=jst.
+        // Without the version it would fetch and read the History text.
+        val c = CitationParser.findCitations("Read Joseph Smith Translation 1:38.").single()
+        assertEquals("pgp/js-m", c.path)
+        assertEquals(1, c.chapter)
+        assertEquals("38", c.verses)
+        assertEquals("jst", c.version)
+    }
+
+    @Test
+    fun `JS-M is the History and carries no version`() {
+        val c = CitationParser.findCitations("Read Joseph Smith Matthew 1:1.").single()
+        assertEquals("pgp/js-m", c.path)
+        assertNull("JS-M must not be confused with the Translation", c.version)
+    }
+
+    @Test
+    fun `an ordinary citation carries no version`() {
+        val c = CitationParser.findCitations("Consider Isaiah 7:11-14.").single()
+        assertNull(c.version)
+    }
+
     // --- fullReference ---
 
     @Test

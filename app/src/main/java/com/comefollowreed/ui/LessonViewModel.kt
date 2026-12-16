@@ -877,12 +877,15 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun fetchVerses(citation: Citation, cache: ChapterCache): List<String> {
-        val cacheKey = "${citation.path}-${citation.chapter}"
+        // The version is part of the identity of the text, so it must be part of
+        // the cache key: JS-M and the JS Translation share a path and would
+        // otherwise serve each other's verses.
+        val cacheKey = "${citation.path}-${citation.chapter}${citation.version?.let { "-$it" } ?: ""}"
         val cached = cache.get(cacheKey, 0)
         val document = if (cached != null) {
             Jsoup.parse(cached)
         } else {
-            val url = ScriptureRepository.chapterUrl(citation.path, citation.chapter)
+            val url = ScriptureRepository.chapterUrl(citation)
             val html = fetchUrl(url) ?: return emptyList()
             cache.put(cacheKey, 0, html)
             Jsoup.parse(html)

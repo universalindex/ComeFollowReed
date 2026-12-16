@@ -12,6 +12,18 @@ class ScriptureRepositoryTest {
         Jsoup.parse(javaClass.getResourceAsStream("/fixtures/scriptures-ot-isa-7.html")!!.reader().readText())
     }
 
+    /**
+     * Doctrine and Covenants 110, captured from the live site.
+     *
+     * Kept as a fixture because this page is the one that broke. It marks its
+     * verses with id="pN" only - there is no data-eng-ref anywhere on it - so a
+     * parser selecting on p.verse[data-eng-ref] found 0 verses on a page that
+     * returned HTTP 200 with all 16 verses present.
+     */
+    private val dcDocument by lazy {
+        Jsoup.parse(javaClass.getResourceAsStream("/fixtures/scriptures-dc-testament-dc-110.html")!!.reader().readText())
+    }
+
     @Test
     fun `chapter url is built from path and chapter`() {
         assertEquals(
@@ -26,6 +38,74 @@ class ScriptureRepositoryTest {
         assertEquals(25, verses.size)
         assertTrue(verses.containsKey(11))
         assertTrue(verses.containsKey(14))
+    }
+
+    @Test
+    fun `parses D&C verses that carry no data-eng-ref`() {
+        // The regression. D&C 110 marks verses with id="pN" and has no
+        // data-eng-ref at all, so selecting on p.verse[data-eng-ref] returned
+        // nothing: a D&C citation was recognised - it got its popup and its
+        // announcement - and then read no verses.
+        val verses = ScriptureRepository.parseChapter(dcDocument)
+
+        assertEquals("D&C 110 has 16 verses", 16, verses.size)
+        assertTrue("verse 1 should be present", verses.containsKey(1))
+        assertTrue("verse 13 should be present", verses.containsKey(13))
+        assertTrue("verse 16 should be present", verses.containsKey(16))
+
+        // And the text is real verse text, not markup or an empty string.
+        val v1 = verses[1].orEmpty()
+        assertTrue(
+            "verse 1 should be readable text, got '$v1'",
+            v1.contains("veil") || v1.contains("minds"),
+        )
+    }
+
+    @Test
+    fun `expanding a D&C citation yields its verses`() {
+        // End to end through expandCitation, which is what the app calls.
+        val citation = Citation(
+            displayName = "Doctrine and Covenants",
+            path = "dc-testament/dc",
+            chapter = 110,
+            verses = "13-16",
+            startIndex = 0,
+            endIndex = 0,
+        )
+        val verses = ScriptureRepository.expandCitation(citation) { _, _ -> dcDocument }
+
+        assertEquals("D&C 110:13-16 is four verses", 4, verses.size)
+        assertTrue(verses.none { it.isBlank() })
+    }
+
+    @Test
+    fun `a JST citation selects the translation version`() {
+        val citation = Citation(
+            displayName = "Joseph Smith Translation",
+            path = "pgp/js-m",
+            chapter = 1,
+            verses = "1-3",
+            startIndex = 0,
+            endIndex = 0,
+            version = "jst",
+        )
+        assertEquals(
+            "the version must reach the URL, or the wrong scripture is read",
+            "https://www.churchofjesuschrist.org/study/scriptures/pgp/js-m/1?lang=eng&version=jst",
+            ScriptureRepository.chapterUrl(citation),
+        )
+    }
+
+    @Test
+    fun `a citation with no version builds a plain url`() {
+        val citation = Citation(
+            displayName = "Isaiah", path = "ot/isa", chapter = 7,
+            verses = "11", startIndex = 0, endIndex = 0,
+        )
+        assertEquals(
+            "https://www.churchofjesuschrist.org/study/scriptures/ot/isa/7?lang=eng",
+            ScriptureRepository.chapterUrl(citation),
+        )
     }
 
     @Test
