@@ -6,10 +6,12 @@ package com.comefollowreed.core
  * Rules (from the app spec):
  *  - Lesson prose is read as-is, split at sentence boundaries so each clip is
  *    a reasonable TTS unit (Kokoro is configured with maxNumSentences = 1).
- *  - A scripture citation is announced where it appears in the prose, but its
- *    verse text is DEFERRED to the end of that section - one Section is one h3
- *    heading, so the scripture plays as a block just before the next heading.
- *    Reading a chapter mid-sentence pulls the listener out of the lesson.
+ *  - A citation naming specific VERSES is announced and read INLINE, where it
+ *    appears in the prose.
+ *  - A citation naming a WHOLE CHAPTER (no verse spec) is DEFERRED to the end of
+ *    its section - one Section is one h3 heading - and announced once, in the
+ *    flush. Reading a whole chapter mid-sentence pulls the listener out of the
+ *    lesson.
  *  - A citation whose verses could not be fetched (offline, bad parse) still
  *    gets its announcement clip so the listener knows a reference was skipped.
  *
@@ -17,6 +19,25 @@ package com.comefollowreed.core
  * so unit tests run against fixtures with no network.
  */
 object ScriptBuilder {
+
+    /**
+     * Identifies this builder's OUTPUT RULES. Bump it whenever [build] changes
+     * what it emits - ordering, wording, which clips are produced.
+     *
+     * It lives here rather than in the serializer because this is the code whose
+     * output it governs: the person changing these rules is reading this file.
+     *
+     * The script cache is keyed on this, and a cached script is replayed
+     * verbatim. Forgetting to bump it serves the previous build's script - which
+     * is how a duplicate whole-chapter announcement survived a rebuild until the
+     * user cleared storage.
+     *
+     *  - v3: verse-specific citations spliced inline; only whole chapters defer.
+     *  - v4: whole-chapter citations no longer announced inline. The deferral
+     *    branch announced AND the end-of-section flush announced, so every
+     *    whole-chapter reference was read twice.
+     */
+    const val BUILDER_VERSION = "v4"
 
     /** One speakable unit. [index] is its position in the final script. */
     data class Clip(
@@ -68,9 +89,10 @@ object ScriptBuilder {
         // Track full-chapter citations already played (across entire lesson).
         val playedChapters = mutableSetOf<String>()
 
-        // Process each section individually. All citations are deferred to the end
-        // of each <h3> section - one Section is one heading, so this is "just
-        // before the next heading" - and each chapter is played once per lesson.
+        // Process each section individually. ONLY WHOLE-CHAPTER citations defer to
+        // the end of each <h3> section - one Section is one heading, so this is
+        // "just before the next heading" - and each chapter is played once per
+        // lesson. Citations naming specific verses are spliced inline instead.
         for (section in lesson.sections) {
             add(section.heading, isScripture = false)
 

@@ -281,10 +281,30 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
                 // 3. Build script with verse fetching.
                 _phase.value = Phase.BUILDING
                 val chapterCache = ChapterCache(File(context.filesDir, "chapters"))
-                val scriptCache = ChapterCache(File(context.filesDir, "scripts"))
 
-                // Check if we have a cached script for this week.
-                val cachedScript = scriptCache.get(weekKey.id, 0)
+                // The script cache lives in a directory named for the builder
+                // version. A cached script is replayed verbatim, so bumping the
+                // version has to invalidate every script written under the old
+                // rules - and versioning the DIRECTORY does that wholesale, while
+                // still letting weeks accumulate inside it.
+                //
+                // Versioning the KEY instead would work for lookup but leaves the
+                // old entries on disk, and pruning them per-file risks deleting
+                // sibling weeks: a sweep scoped to one week's key reduces the whole
+                // directory to that week, so navigating prev/next re-fetches every
+                // lesson.
+                //
+                // This is what was missing when a commit changed how whole-chapter
+                // citations are announced: the cache stayed keyed on weekId alone,
+                // the old script was replayed verbatim, and the duplicate survived a
+                // rebuild until the user cleared storage.
+                val scriptsRoot = File(context.filesDir, "scripts")
+                val scriptCache = ChapterCache(File(scriptsRoot, ScriptBuilder.BUILDER_VERSION))
+                pruneOldScriptVersions(scriptsRoot)
+
+                val cacheKey = weekKey.id
+
+                val cachedScript = scriptCache.get(cacheKey, 0)
                 if (cachedScript != null) {
                     val cachedClips = ClipSerializer.deserialize(cachedScript)
                     if (cachedClips.isNotEmpty()) {
@@ -299,7 +319,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
                 )
 
                 // Cache the script for next time.
-                ClipSerializer.serialize(clips)?.let { scriptCache.put(weekKey.id, 0, it) }
+                ClipSerializer.serialize(clips)?.let { scriptCache.put(cacheKey, 0, it) }
 
                 publishClips(clips)
             } catch (e: Exception) {
@@ -764,6 +784,24 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         val engine = tts ?: createTtsEngine() ?: return null
         val store = getOrCreateAudioStore(engine)
         return PlaybackController(store, _weekId.value, _voiceSid.value)
+    }
+
+    /**
+     * Delete script-cache directories left behind by older builder versions.
+     *
+     * Only [ScriptBuilder.BUILDER_VERSION] is kept. Runs once per prepare, but is
+     * cheap and idempotent: after the first run there is nothing to remove.
+     *
+     * Best-effort by design - a failure to delete is a disk-space problem, not a
+     * correctness one, and must not abort loading the lesson.
+     */
+    private fun pruneOldScriptVersions(scriptsRoot: File) {
+        val keep = ScriptBuilder.BUILDER_VERSION
+        runCatching {
+            scriptsRoot.listFiles()
+                ?.filter { it.isDirectory && it.name != keep }
+                ?.forEach { it.deleteRecursively() }
+        }
     }
 
     private fun synthesizeClip(text: String): FloatArray {

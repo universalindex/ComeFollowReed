@@ -2,6 +2,7 @@ package com.comefollowreed.core
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -47,5 +48,21 @@ class ChapterCacheTest {
         cache.clear()
         assertNull(cache.get("ot/isa", 7))
         assertNull(cache.get("nt/jn", 3))
+    }
+
+    @Test
+    fun `two caches in different roots do not see each other`() {
+        // The script cache is versioned by directory, so an older version's
+        // scripts live in a sibling directory and must not be readable from the
+        // current one. This is what makes a builder-version bump invalidate
+        // wholesale without deleting other weeks.
+        val scriptsRoot = tempFolder.newFolder("scripts")
+        val v4 = ChapterCache(java.io.File(scriptsRoot, "v4"))
+
+        v4.put("2026-12-13", 0, "current")
+
+        val v3 = ChapterCache(java.io.File(scriptsRoot, "v3"))
+        assertNull("the older version directory is not visible", v3.get("2026-12-13", 0))
+        assertNotNull("and the current one is", v4.get("2026-12-13", 0))
     }
 }

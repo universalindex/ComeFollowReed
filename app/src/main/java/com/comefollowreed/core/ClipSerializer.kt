@@ -13,7 +13,7 @@ package com.comefollowreed.core
  *
  * Format (versioned so an old cache is discarded rather than mis-parsed):
  *
- *     cfmc-clips-v3
+ *     cfmc-clips-{BUILDER_VERSION}
  *     {index}\t{isScripture}\t{citation}\t{text}\n
  *     ...
  *
@@ -27,24 +27,12 @@ package com.comefollowreed.core
 object ClipSerializer {
 
     /**
-     * Bumped when the ORDER or CONTENT of the clip list changes, not just the
-     * encoding - a cached script is replayed verbatim, so a stale one silently
-     * keeps the old ordering rules.
-     *
-     * v3: verse-specific citations are now spliced inline instead of being
-     * deferred to the end of the section. Only whole-chapter citations defer.
-     *
-     * v4: whole-chapter citations are no longer announced inline. The deferral
-     * branch used to emit an announcement AND the end-of-section flush emitted
-     * one, so every whole-chapter reference was read twice - once bare mid-prose
-     * with no verses, then again with its verses at the end of the section.
-     *
-     * v4 was missed the first time this rule was applied and the double read
-     * survived a rebuild, because reinstalling does not clear filesDir: the
-     * cached v3 script was replayed verbatim. Bump this on EVERY clip-list
-     * change, including removing a clip.
+     * The blob header. Reads [ScriptBuilder.BUILDER_VERSION] directly rather than
+     * keeping a local copy: the thing that invalidates a cache is a change in what
+     * the script LOOKS like, not a change in how it is serialised, so the constant
+     * and its history live next to the code whose output it governs.
      */
-    private const val FORMAT = "cfmc-clips-v4"
+    private val FORMAT: String get() = "cfmc-clips-${ScriptBuilder.BUILDER_VERSION}"
 
     /** Encode [clips], or null if nothing to store (avoids caching an empty script). */
     fun serialize(clips: List<ScriptBuilder.Clip>): String? {

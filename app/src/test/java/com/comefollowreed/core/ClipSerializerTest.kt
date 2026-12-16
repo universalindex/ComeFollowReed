@@ -106,4 +106,19 @@ class ClipSerializerTest {
         assertTrue(ClipSerializer.deserialize("").isEmpty())
         assertTrue(ClipSerializer.deserialize("cfmc-clips-v2\nnot a valid line").isEmpty())
     }
+
+    @Test
+    fun `the blob header carries the builder version`() {
+        // The version is the only thing standing between a changed script and a
+        // stale cached one. It was left at v3 while the clip list changed, and the
+        // old script was replayed verbatim until the user cleared storage.
+        val blob = ClipSerializer.serialize(
+            listOf(ScriptBuilder.Clip(0, "Just prose.", false, null)),
+        )!!
+
+        assertTrue(
+            "header must carry BUILDER_VERSION so a bump invalidates old blobs",
+            blob.startsWith("cfmc-clips-${ScriptBuilder.BUILDER_VERSION}"),
+        )
+    }
 }
