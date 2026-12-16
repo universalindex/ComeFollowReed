@@ -548,25 +548,40 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun seekTo(index: Int) {
         if (index !in 0 until _totalClips.value) return
-        updateClipTextFor(index)
-        // Build first so a missing engine cannot stop playback and return
-        // silently. See play().
-        val controller = createController() ?: run {
-            _error.value = "No text-to-speech engine available on this device."
-            return
+
+        // Reuse the live controller when there is one. A seek does not change the
+        // week or the voice, so there is nothing a new controller would differ in.
+        //
+        // Building a fresh one here was the bug behind skip and seek doing nothing.
+        // The outgoing controller's coroutine is cancelled, but its finally block
+        // still runs - asynchronously, AFTER the replacement has started - and
+        // wrote STOPPED over the new loop's RENDERING. Fencing that write on the
+        // generation does not help, because the two controllers own SEPARATE
+        // machines with independent counters: the old loop's generation is still
+        // current as far as its own machine is concerned. Only sharing one
+        // controller makes the generation fence mean anything.
+        val controller = activeController ?: run {
+            val fresh = createController() ?: run {
+                _error.value = "No text-to-speech engine available on this device."
+                return
+            }
+            attachController(fresh)
+            fresh
         }
 
-        // Same reasoning as play(): the outgoing controller has its own
-        // AudioTrack and generation counter, so leaving it running would play a
-        // second stream while the seek target played. See play().
-        activeController?.stop()
-        // Attach BEFORE seeking. Without this the ViewModel listens to nothing:
-        // pause() drove a controller whose state no one observed, the UI never
-        // learned the clip had moved, and the notification stopped tracking
-        // playback. seekTo also restarts the loop, so the service has to be
-        // re-armed or the notification keeps showing the old clip.
-        attachController(controller)
-        controller.seekTo(index, { text -> synthesizeClip(text) }, viewModelScope)
+        // The controller bounds-checks against ITS OWN clip list, which is not
+        // always the same list _totalClips was read from - a controller built for
+        // a previous script, or clips republished while the controller survived,
+        // both leave them disagreeing. Nothing may be published until the seek is
+        // known to have taken, or the UI shows a clip that is not playing and the
+        // wrong resume position outlives a restart.
+        if (!controller.seekTo(index, { text -> synthesizeClip(text) }, viewModelScope)) return
+
+        // Only now is the position real. Attach BEFORE seeking when this is a
+        // fresh controller: without it the ViewModel listens to nothing, pause()
+        // drove a controller whose state no one observed, and the notification
+        // stopped tracking playback.
+        updateClipTextFor(index)
         saveResumeIndex(index)
         startPlaybackService()
     }

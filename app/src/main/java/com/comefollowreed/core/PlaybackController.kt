@@ -58,6 +58,22 @@ class PlaybackController(
      */
     private val machine = PlaybackMachine()
 
+    /**
+     * Set false once this controller has been superseded by another one.
+     *
+     * The generation counter cannot do this job across controllers. Each
+     * controller owns its own machine with an independent counter, so a loop in a
+     * discarded controller still sees its own generation as current - and its
+     * cancelled coroutine's finally block still runs, asynchronously, after the
+     * replacement has started. Without this flag that block writes STOPPED over
+     * the new controller's RENDERING, which is why skip and seek appeared to do
+     * nothing: the audio moved, the UI did not.
+     *
+     * [stop] sets it. The ViewModel is the only thing that retires a controller.
+     */
+    @Volatile
+    private var retired = false
+
     // The generation counter lives on [machine]. It replaced a separate `stopped`
     // boolean that was checked alongside it; the two overlapped completely, and the
     // boolean was the weaker signal - it could not distinguish "stopped" from
@@ -102,6 +118,12 @@ class PlaybackController(
 
         this.clips = clips
 
+        // A start un-retires. stop() sets the flag because the controller is being
+        // replaced, and without clearing it here a controller reused after a stop
+        // would run a loop whose every state write is suppressed - audio would
+        // play with the UI stuck on STOPPED.
+        retired = false
+
         // The machine owns the generation bump and the RENDERING transition. It
         // returns the generation this call's loop must run under; there used to be
         // a second increment above this one whose value was never read.
@@ -118,7 +140,23 @@ class PlaybackController(
                     // stopped
                 } finally {
                     releaseTrack()
-                    if (_state.value != State.PAUSED) {
+                    // Only this loop may write a terminal state, and only while it
+                    // still owns the machine and has not been retired.
+                    //
+                    // Cancellation does not stop this block from running: it runs
+                    // asynchronously after the job is cancelled, so an unguarded
+                    // write here lands AFTER a replacement has published RENDERING
+                    // or PLAYING. That is what a skip did - the outgoing controller
+                    // was stopped, the replacement started, then this superseded
+                    // loop overwrote the state with STOPPED, leaving the UI showing
+                    // a stopped player while audio played and the clip number
+                    // appeared not to move.
+                    //
+                    // Both checks are needed. The generation fences loops within
+                    // THIS controller; retired fences loops in a controller that
+                    // another one has taken over from, which the generation cannot
+                    // see because each controller counts independently.
+                    if (!retired && machine.isCurrent(gen) && _state.value != State.PAUSED) {
                         _state.value = State.STOPPED
                     }
                 }
@@ -145,6 +183,10 @@ class PlaybackController(
             if (machine.shouldAbort(gen)) return
 
             val clip = clips[i]
+            // Re-check after the pause wait: a stop or a retire can land while
+            // this loop was sleeping, and publishing an index afterwards would
+            // move the UI to a clip that is no longer playing.
+            if (machine.shouldAbort(gen) || retired) return
             _currentIndex.value = i
 
             // Get or render the clip's audio. Keyed by the clip TEXT, not by
@@ -157,6 +199,11 @@ class PlaybackController(
                 audioStore.writeClip(weekId, clip.text, pcm, sid)
                 pcm
             }
+
+            // Synthesis can take long enough for a newer start() or a retire to
+            // land. Check again before touching state, or this loop publishes
+            // RENDERING over the replacement's PLAYING.
+            if (machine.shouldAbort(gen) || retired) return
 
             // A pause requested while this clip was synthesizing lands here. Do
             // not advance: the top of the loop waits for resume and then plays
@@ -179,6 +226,12 @@ class PlaybackController(
             onClipFinished?.invoke(i)
             i++
         }
+
+        // Reached after a normal finish AND when the loop never ran at all (empty
+        // script, or a startIndex past the end), so it needs the same guard as
+        // every other state write. Without it a retired loop with no clips left
+        // still publishes STOPPED over its replacement.
+        if (retired || !machine.isCurrent(gen)) return
         machine.finishIfNotPaused()
         _state.value = State.STOPPED
     }
@@ -254,7 +307,15 @@ class PlaybackController(
         _state.value = State.PLAYING
     }
 
+    /**
+     * Retire this controller: stop its loop and mark it superseded.
+     *
+     * Marking it retired matters beyond stopping the job. A cancelled coroutine's
+     * finally block still runs, asynchronously, and without the flag it would
+     * publish STOPPED after a replacement had already started - see [retired].
+     */
     fun stop() {
+        retired = true
         machine.stop()
         playbackJob?.cancel()
         releaseTrack()
@@ -262,13 +323,20 @@ class PlaybackController(
     }
 
     /**
-     * Jump to [index] and (re)start playback from there. This is the only
-     * correct way to skip: the playback loop runs on a coroutine holding a
-     * local `i`, so merely setting _currentIndex does nothing. We cancel the
-     * current job and relaunch from the requested index.
+     * Jump to [index] and restart playback from there.
+     *
+     * Returns false when [index] is not in this controller's clip list, in which
+     * case nothing was started. Callers must act on that: the ViewModel bounds
+     * checks against its own _totalClips and optimistically updates the displayed
+     * clip, so a silently rejected seek leaves the UI showing a clip that is not
+     * playing and persists the wrong resume position.
+     *
+     * The two lists are the same object in the normal case, but not always - a
+     * controller built for a previous script, or clips republished while the
+     * controller survived, both leave them disagreeing.
      */
-    fun seekTo(index: Int, synthesize: (String) -> FloatArray, scope: CoroutineScope) {
-        if (index !in clips.indices) return
+    fun seekTo(index: Int, synthesize: (String) -> FloatArray, scope: CoroutineScope): Boolean {
+        if (index !in clips.indices) return false
         // start() already cancels the old job, releases the track, and bumps the
         // generation, so delegating is sufficient.
         //
@@ -279,6 +347,7 @@ class PlaybackController(
         // closes: playSamples captures the track it is draining and bails the
         // moment audioTrack no longer === it, which start() has already nulled.
         start(clips, index, synthesize, scope)
+        return true
     }
 
     private fun releaseTrack() {

@@ -44,6 +44,30 @@ class PlaybackMachineTest {
     }
 
     @Test
+    fun `a superseded loop must not write a terminal state`() {
+        // The skip bug. stop() cancels the job, but the cancelled coroutine's
+        // finally block still runs - asynchronously, after the replacement has
+        // already started. Writing STOPPED unconditionally there overwrote the
+        // new loop's RENDERING, so the UI showed a stopped player while audio
+        // played and the clip number appeared not to move.
+        //
+        // The rule: a loop may only publish a terminal state while its generation
+        // is still current.
+        val m = machine()
+        val superseded = m.start(total = 3, startIndex = 0)
+
+        // The skip path: stop the old controller, then start the replacement.
+        m.stop()
+        val replacement = m.start(total = 3, startIndex = 2)
+
+        assertFalse(
+            "the superseded loop must not be allowed to publish a state",
+            m.isCurrent(superseded),
+        )
+        assertTrue("the replacement is current", m.isCurrent(replacement))
+    }
+
+    @Test
     fun `two machines have independent generations`() {
         // This is the two-streams-at-once bug: a generation check in one controller
         // cannot fence a loop in another, so both loops ran in parallel.
