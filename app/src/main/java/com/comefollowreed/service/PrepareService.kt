@@ -31,6 +31,23 @@ class PrepareService : Service() {
         const val START_ACTION = "com.comefollowreed.PREPARE_START"
         const val STOP_ACTION = "com.comefollowreed.PREPARE_STOP"
 
+        /**
+         * Broadcast as synthesis progresses, so an open Activity can drive its own
+         * progress bar. The notification alone was not enough: the service owns the
+         * notification, so the ViewModel had no way to observe progress and the
+         * in-app bar sat at zero while the notification advanced.
+         */
+        const val PROGRESS_ACTION = "com.comefollowreed.PREPARE_PROGRESS"
+        const val EXTRA_DONE = "done"
+        const val EXTRA_TOTAL = "total"
+
+        /**
+         * True when this is the last broadcast for the week - finished, stopped,
+         * or failed. Without it the in-app bar has no way to know a run ended on a
+         * path that never reports 100%, and would latch at "preparing" forever.
+         */
+        const val EXTRA_FINISHED = "finished"
+
         const val EXTRA_WEEK_ID = "week_id"
         const val EXTRA_LESSON_TITLE = "lesson_title"
         const val EXTRA_CLIP_TEXTS = "clip_texts"   // Array<String>
@@ -118,9 +135,12 @@ class PrepareService : Service() {
                 for ((index, text) in clipTexts.withIndex()) {
                     if (!coroutineContext[Job]!!.isActive) break
 
-                    if (!store.hasClip(weekId, index, sid)) {
+                    // Keyed by the clip TEXT, so a re-prepended or reordered script
+                    // re-renders only what actually changed instead of replaying
+                    // the old script's audio at shifted indices.
+                    if (!store.hasClip(weekId, text, sid)) {
                         val pcm = engine.synthesizeFast(text, sid = sid)
-                        store.writeClip(weekId, index, pcm, sid)
+                        store.writeClip(weekId, text, pcm, sid)
                         rendered++
                     } else {
                         skipped++
@@ -134,6 +154,7 @@ class PrepareService : Service() {
                             val manager = getSystemService(NotificationManager::class.java)
                             manager.notify(notificationIdFor(weekId), buildProgressNotification(title, done, totalClips, weekId))
                         }
+                        broadcastProgress(weekId, done, totalClips)
                     }
                 }
 
@@ -141,10 +162,13 @@ class PrepareService : Service() {
                 android.util.Log.i("PrepareService", "Done: $rendered rendered, $skipped skipped, ${totalClips} total, ${elapsed}ms")
 
                 if (coroutineContext[Job]!!.isActive) {
-                    store.saveMeta(
-                        AudioStore.WeekMeta(weekId, clipTexts.size, engine.sampleRate, 0),
-                        sid,
-                    )
+                    // Drop clips belonging to an older version of this script. They
+                    // can never be read again - the key is the text - but they would
+                    // otherwise accumulate on disk.
+                    val pruned = store.pruneTo(weekId, clipTexts.toList(), sid)
+                    if (pruned > 0) {
+                        android.util.Log.i("PrepareService", "Pruned $pruned orphaned clips")
+                    }
                     withContext(Dispatchers.Main) {
                         val manager = getSystemService(NotificationManager::class.java)
                         manager.notify(notificationIdFor(weekId), buildDoneNotification(title, clipTexts.size))
@@ -152,6 +176,8 @@ class PrepareService : Service() {
                             stopForeground(STOP_FOREGROUND_REMOVE)
                         }
                     }
+                    // Terminal: releases the in-app bar.
+                    broadcastProgress(weekId, totalClips, totalClips, finished = true)
                 }
             } catch (_: CancellationException) {
                 withContext(Dispatchers.Main) {
@@ -161,6 +187,7 @@ class PrepareService : Service() {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                     }
                 }
+                broadcastProgress(weekId, 0, 0, finished = true)
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     val manager = getSystemService(NotificationManager::class.java)
@@ -172,6 +199,7 @@ class PrepareService : Service() {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                     }
                 }
+                broadcastProgress(weekId, 0, 0, finished = true)
             } finally {
                 activeJobs.remove(weekId)
             }
@@ -179,10 +207,38 @@ class PrepareService : Service() {
         activeJobs[weekId] = job
     }
 
+    /**
+     * Tell any listening Activity how far synthesis has got.
+     *
+     * Explicitly scoped to this app's package so no other app can observe
+     * synthesis progress.
+     */
+    private fun broadcastProgress(
+        weekId: String,
+        done: Int,
+        total: Int,
+        finished: Boolean = false,
+    ) {
+        runCatching {
+            sendBroadcast(
+                Intent(PROGRESS_ACTION)
+                    .setPackage(packageName)
+                    .putExtra(EXTRA_WEEK_ID, weekId)
+                    .putExtra(EXTRA_DONE, done)
+                    .putExtra(EXTRA_TOTAL, total)
+                    .putExtra(EXTRA_FINISHED, finished),
+            )
+        }
+    }
+
     private fun handleStop(intent: Intent) {
         val weekId = intent.getStringExtra(EXTRA_WEEK_ID) ?: return
         activeJobs[weekId]?.cancel()
         activeJobs.remove(weekId)
+        // Release the in-app bar. Cancellation is also caught in the job, but this
+        // fires immediately - the bar should not stay pinned while the job winds
+        // down, and a Stop pressed before the job started would never be caught.
+        broadcastProgress(weekId, 0, 0, finished = true)
         val manager = getSystemService(NotificationManager::class.java)
         manager.cancel(notificationIdFor(weekId))
         if (activeJobs.none { it.value.isActive }) {

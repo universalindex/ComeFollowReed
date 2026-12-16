@@ -323,6 +323,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         }
         _playbackState.value = PlaybackController.State.IDLE
         _phase.value = Phase.READY
+        refreshCacheStatus()
     }
 
     /**
@@ -533,6 +534,62 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _prepareProgress = MutableStateFlow(0 to 0)
     val prepareProgress: StateFlow<Pair<Int, Int>> = _prepareProgress.asStateFlow()
+
+    /**
+     * Voices that already have this week's audio cached, so the UI can show what
+     * is ready to play offline instead of only finding out on playback.
+     */
+    private val _cachedVoiceSids = MutableStateFlow<List<Int>>(emptyList())
+    val cachedVoiceSids: StateFlow<List<Int>> = _cachedVoiceSids.asStateFlow()
+
+    /** Clips of the current script that are already rendered for [sid]. */
+    private val _cachedClipCount = MutableStateFlow(0)
+    val cachedClipCount: StateFlow<Int> = _cachedClipCount.asStateFlow()
+
+    /**
+     * Called from MainActivity when PrepareService reports progress.
+     *
+     * The service owns the notification, so without this the in-app progress bar
+     * had no source of updates and sat at zero for the whole run.
+     */
+    fun onPrepareProgress(weekId: String, done: Int, total: Int, finished: Boolean) {
+        // Ignore progress for a week that is not on screen - otherwise switching
+        // weeks lets a background prepare overwrite this week's bar.
+        if (weekId != _weekId.value) return
+
+        if (finished) {
+            _isPreparingAll.value = false
+            refreshCacheStatus()
+            return
+        }
+        if (total <= 0) return
+
+        _prepareProgress.value = done to total
+        _isPreparingAll.value = done < total
+    }
+
+    /**
+     * Refresh the cache-readiness numbers for the current week and voice.
+     * Cheap - it stats files, it does not read audio.
+     */
+    fun refreshCacheStatus() {
+        // The store is created lazily on first play, which meant the panel reported
+        // "not cached" on a cold start even when audio was already on disk. Create
+        // it as soon as the engine is known so the first render is accurate.
+        val store = audioStore ?: tts?.let { getOrCreateAudioStore(it) }
+        if (store == null) {
+            _cachedVoiceSids.value = emptyList()
+            _cachedClipCount.value = 0
+            return
+        }
+        val weekId = _weekId.value
+        val texts = _clips.value.map { it.text }
+        val sid = _voiceSid.value
+
+        _cachedClipCount.value =
+            if (texts.isEmpty()) 0 else store.cachedClipCount(weekId, texts, sid)
+        _cachedVoiceSids.value = store.cachedVoiceIds(weekId)
+    }
 
     /**
      * Start the foreground service to pre-synthesize all clips for the current

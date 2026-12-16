@@ -147,11 +147,13 @@ class PlaybackController(
             val clip = clips[i]
             _currentIndex.value = i
 
-            // Get or render the clip's audio (voice-keyed by sid).
-            val samples = audioStore.readClip(weekId, i, sid) ?: run {
+            // Get or render the clip's audio. Keyed by the clip TEXT, not by
+            // index: a changed script shifts indices, and index-keyed audio then
+            // replays the old script's words at the new positions.
+            val samples = audioStore.readClip(weekId, clip.text, sid) ?: run {
                 _state.value = State.RENDERING
                 val pcm = synthesize(clip.text)
-                audioStore.writeClip(weekId, i, pcm, sid)
+                audioStore.writeClip(weekId, clip.text, pcm, sid)
                 pcm
             }
 

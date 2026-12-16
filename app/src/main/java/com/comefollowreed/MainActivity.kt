@@ -18,12 +18,14 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.comefollowreed.core.ComeFollowMeSchedule
+import com.comefollowreed.service.PrepareService
 import com.comefollowreed.ui.LessonViewModel
 import kotlinx.coroutines.launch
 
@@ -101,6 +103,39 @@ private fun MainScreen(viewModel: LessonViewModel = viewModel()) {
     // Whether the "Audio Options" section (voice + prepare) is expanded.
     var optionsExpanded by remember { mutableStateOf(false) }
 
+    // Drive the in-app prepare bar from the service. The notification alone was
+    // not enough: the service owns it, so the ViewModel never heard about
+    // progress and the bar sat at zero while the notification advanced.
+    val appContext = LocalContext.current.applicationContext
+
+    DisposableEffect(appContext) {
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(ctx: android.content.Context, intent: android.content.Intent) {
+                viewModel.onPrepareProgress(
+                    weekId = intent.getStringExtra(PrepareService.EXTRA_WEEK_ID).orEmpty(),
+                    done = intent.getIntExtra(PrepareService.EXTRA_DONE, 0),
+                    total = intent.getIntExtra(PrepareService.EXTRA_TOTAL, 0),
+                    finished = intent.getBooleanExtra(PrepareService.EXTRA_FINISHED, false),
+                )
+            }
+        }
+        // RECEIVER_NOT_EXPORTED: only this app sends the progress broadcast, and
+        // Android 13+ requires the flag to be stated explicitly. The constant is
+        // API 33, so older releases use the unflagged overload - the receiver is
+        // still private because the sender sets the package on the intent.
+        val filter = android.content.IntentFilter(PrepareService.PROGRESS_ACTION)
+
+        @Suppress("DEPRECATION")
+        appContext.registerReceiver(
+            receiver,
+            filter,
+            null,
+            null,
+            if (android.os.Build.VERSION.SDK_INT >= 33) Context.RECEIVER_NOT_EXPORTED else 0,
+        )
+        onDispose { appContext.unregisterReceiver(receiver) }
+    }
+
     LaunchedEffect(Unit) {
         viewModel.prepare()
         viewModel.loadVoices()
@@ -155,6 +190,8 @@ private fun MainScreen(viewModel: LessonViewModel = viewModel()) {
             engineName = viewModel.engineName.collectAsState().value,
             isPreparingAll = isPreparingAll,
             prepareProgress = prepareProgress,
+            cachedClipCount = viewModel.cachedClipCount.collectAsState().value,
+            cachedVoiceCount = viewModel.cachedVoiceSids.collectAsState().value.size,
             optionsExpanded = optionsExpanded,
             onToggleOptions = { optionsExpanded = !optionsExpanded },
             onPrepareAll = { viewModel.prepareAll() },
@@ -190,6 +227,8 @@ private fun AudioPanel(
     engineName: String,
     isPreparingAll: Boolean,
     prepareProgress: Pair<Int, Int>,
+    cachedClipCount: Int,
+    cachedVoiceCount: Int,
     optionsExpanded: Boolean,
     onToggleOptions: () -> Unit,
     onPrepareAll: () -> Unit,
@@ -393,6 +432,33 @@ private fun AudioPanel(
                         }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
+                }
+
+                // Cache status: how much of this week is already rendered for the
+                // selected voice, and which voices have anything cached at all.
+                // Without this there was no way to tell a cached week from one that
+                // would still have to synthesize on first playback.
+                if (clipCount > 0 && !isPreparingAll) {
+                    val ready = cachedClipCount
+                    when {
+                        ready >= clipCount -> Text(
+                            text = "Audio cached for this voice ($clipCount clips)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        ready > 0 -> Text(
+                            text = "Audio cached: $ready/$clipCount clips for this voice",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                        else -> Text(
+                            text = if (cachedVoiceCount > 0) {
+                                "Not cached for this voice ($cachedVoiceCount other voices cached)"
+                            } else {
+                                "Not cached - will synthesize on first playback"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
                 }
 
                 // Prepare All button.
