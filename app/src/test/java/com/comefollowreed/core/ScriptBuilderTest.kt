@@ -198,23 +198,75 @@ class ScriptBuilderTest {
     }
 
     @Test
-    fun `a parenthetical reference does not leave stray punctuation in prose`() {
-        // Regression: stripping parentheticals ran on the fragments BETWEEN
-        // citations, which have unbalanced parens. "... testified (Isaiah 7:14)
-        // of ..." was split at the citation, leaving "... testified (" and
-        // ") of ..." as two clips with a stray paren each.
+    fun `a bare parenthetical reference stays intact in the prose`() {
+        // A parenthetical NOT preceded by a quote is kept as ordinary prose and is
+        // NOT spliced apart. Splitting at the citation inside it would leave
+        // "... testified (" and ") of these things." as two fragments.
         val clips = ScriptBuilder.build(
             lesson("Sunday" to "The prophets testified (Isaiah 7:14) of these things."),
         ) { listOf("Verse text.") }
 
         val prose = clips.filter { !it.isScripture }.map { it.text }
         assertTrue(
-            "no clip should contain a stray paren, got $prose",
-            prose.none { it.contains("(") || it.contains(")") },
+            "the sentence should survive as one intact clip, got $prose",
+            prose.any { it == "The prophets testified (Isaiah 7:14) of these things." },
         )
         assertTrue(
-            "the sentence should survive as one clean clip, got $prose",
-            prose.any { it.contains("The prophets testified of these things.") },
+            "no orphan fragment should remain, got $prose",
+            prose.none { it.trimEnd() == "The prophets testified (" || it.startsWith(")") },
+        )
+    }
+
+    @Test
+    fun `the introduction suppresses every parenthetical reference`() {
+        // The intro is framing, not scripture study: quoted or not, references
+        // are dropped there.
+        val clips = ScriptBuilder.build(
+            lesson(
+                "Introduction" to "This week we read (Isaiah 7:14) and \"behold\" (Genesis 1:2).",
+            ),
+        ) { listOf("Verse text.") }
+
+        val texts = clips.map { it.text }
+        assertTrue(
+            "no scripture should be spliced into the intro, got $texts",
+            texts.none { it.contains("Read Isaiah") || it.contains("Read Genesis") },
+        )
+        assertTrue(
+            "the prose should survive without parens, got $texts",
+            texts.any { it.contains("This week we read") && !it.contains("(") },
+        )
+    }
+
+    @Test
+    fun `a parenthetical citation after a quote is stripped`() {
+        // Here the reference is a source note attached to the quote, not part of
+        // the sentence, so reading it aloud interrupts the passage.
+        assertEquals(
+            "\"I will give a sign\" is the promise.",
+            ScriptBuilder.stripParentheticalCitations(
+                "\"I will give a sign\" (Isaiah 7:14) is the promise.",
+            ),
+        )
+    }
+
+    @Test
+    fun `a non citation paren after a quote is kept`() {
+        assertEquals(
+            "\"Amazing\" (meaning wonderful) describes it.",
+            ScriptBuilder.stripParentheticalCitations(
+                "\"Amazing\" (meaning wonderful) describes it.",
+            ),
+        )
+    }
+
+    @Test
+    fun `a parenthetical citation after a typographic quote is stripped`() {
+        assertEquals(
+            "\u201CA sign will come\u201D foretold this.",
+            ScriptBuilder.stripParentheticalCitations(
+                "\u201CA sign will come\u201D (Isaiah 7:14) foretold this.",
+            ),
         )
     }
 

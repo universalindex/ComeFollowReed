@@ -74,26 +74,34 @@ object ScriptBuilder {
         for (section in lesson.sections) {
             add(section.heading, isScripture = false)
 
-            // Introduction sections: read prose only, suppress all citation
-            // splicing and parenthetical references.
+            // Introduction sections: read prose only. Every parenthetical
+            // reference is dropped here - quoted or not - because the intro is
+            // framing, not scripture study.
             if (section.heading == "Introduction") {
-                addProse(stripParentheticalCitations(section.bodyText))
+                addProse(stripParentheticalCitations(section.bodyText, onlyAfterQuote = false))
                 continue
             }
 
             // Whole-chapter citations held back until the end of the section.
             val deferredCitations = mutableListOf<Citation>()
 
-            // Strip parenthetical references BEFORE parsing, and parse the
-            // cleaned text. Stripping afterwards ran on the fragments between
-            // citations, which have unbalanced parens: "... testified (Isaiah
-            // 7:14) of ..." was split at the citation, leaving "... testified ("
-            // and ") of ..." as two prose clips with a stray paren each.
+            // Strip quote-attached parentheticals BEFORE parsing, then parse the
+            // cleaned text so citation indices line up with what is sliced.
+            // Stripping afterwards ran on the fragments BETWEEN citations, which
+            // have unbalanced parens.
             val body = stripParentheticalCitations(section.bodyText)
+
+            // Parentheticals left in the prose are read as ordinary text. A
+            // citation inside one must not be spliced out, or the prose is cut at
+            // the paren and leaves "... testified (" and ") of ..." as fragments.
+            val keptParentheticals = findParentheticalSpans(body)
 
             var cursor = 0
             for (citation in CitationParser.findCitations(body)) {
                 if (citation.startIndex < cursor || citation.endIndex <= citation.startIndex) continue
+                if (keptParentheticals.any { it.first <= citation.startIndex && citation.endIndex <= it.last }) {
+                    continue
+                }
 
                 addProse(body.substring(cursor, citation.startIndex))
                 cursor = citation.endIndex
@@ -198,20 +206,24 @@ object ScriptBuilder {
     }
 
     /**
-     * Strips parenthetical scripture citations from prose so TTS doesn't read them.
-     * Handles patterns like:
-     *   - "(Genesis 1:2)"
-     *   - "(see Genesis 1:26)"
-     *   - "(D&C 101:32–34)"
-     *   - "(Psalm 119:105, 140)"
-     *   - "(see also 1 Corinthians 11:11; The Family: A Proclamation...)"
-     * Also strips standalone "Book Chapter:Verse" references that appear in
-     * parenthetical context after a quote.
+     * Strips a parenthetical citation ONLY when it follows a quotation mark, as
+     * in: "...the promised seed" (Isaiah 7:14).
+     *
+     * A bare parenthetical - The prophets testified (Isaiah 7:14) of these things.
+     * - is left alone, because the parser reads that reference inline and dropping
+     * it here would lose the scripture entirely.
+     *
+     * The quoted case is different: the reference is a source note attached to the
+     * quote, not part of the sentence, so reading it aloud interrupts the passage.
+     *
+     * Handles " ' and the typographic close quotes U+201D / U+2019.
      */
-    fun stripParentheticalCitations(text: String): String {
-        // Remove parenthetical groups that contain scripture-like references.
-        // A parenthetical is considered a citation if it contains a book name
-        // followed by a digit (chapter number).
+    /**
+     * @param onlyAfterQuote when true (default), only a parenthetical that follows
+     *   a closing quote is removed. When false, EVERY parenthetical citation is
+     *   removed - used for the Introduction, which suppresses references entirely.
+     */
+    fun stripParentheticalCitations(text: String, onlyAfterQuote: Boolean = true): String {
         val result = StringBuilder()
         var i = 0
         while (i < text.length) {
@@ -231,8 +243,13 @@ object ScriptBuilder {
                     continue
                 }
                 val inner = text.substring(i + 1, j - 1)
-                // Check if this looks like a scripture citation.
-                if (looksLikeScriptureCitation(inner)) {
+                // By default only strip when a quote closes just before this paren,
+                // allowing whitespace between them; elsewhere the reference is
+                // inline prose the parser should handle. The Introduction passes
+                // onlyAfterQuote = false to drop every reference.
+                val strip = looksLikeScriptureCitation(inner) &&
+                    (!onlyAfterQuote || followsQuote(text, i))
+                if (strip) {
                     // Skip the entire parenthetical, but keep surrounding punctuation clean.
                     // If there's a space before the paren and the next char is punctuation or
                     // end, don't leave a dangling space.
@@ -252,6 +269,43 @@ object ScriptBuilder {
             i++
         }
         return result.toString().replace(Regex("  +"), " ").trim()
+    }
+
+    /**
+     * Inclusive [start, end] spans of every balanced parenthetical group in [text].
+     * Used to avoid splicing a citation out of a parenthetical that was kept as
+     * prose, which would cut the sentence in half.
+     */
+    private fun findParentheticalSpans(text: String): List<IntRange> {
+        val spans = mutableListOf<IntRange>()
+        var i = 0
+        while (i < text.length) {
+            if (text[i] != '(') {
+                i++
+                continue
+            }
+            var depth = 1
+            var j = i + 1
+            while (j < text.length && depth > 0) {
+                if (text[j] == '(') depth++
+                if (text[j] == ')') depth--
+                j++
+            }
+            if (depth > 0) break // unbalanced; nothing further is well-formed
+            spans.add(i until j)
+            i = j
+        }
+        return spans
+    }
+
+    /**
+     * True if a closing quotation mark appears immediately before the paren at
+     * [openIndex], ignoring whitespace. Covers straight and typographic quotes.
+     */
+    private fun followsQuote(text: String, openIndex: Int): Boolean {
+        var k = openIndex - 1
+        while (k >= 0 && text[k].isWhitespace()) k--
+        return k >= 0 && text[k] in charArrayOf('"', '\'', '\u201D', '\u2019')
     }
 
     /** Returns true if [text] looks like a scripture citation or reference list. */
