@@ -40,8 +40,13 @@ object ScriptBuilder {
      *    read instead of being left as literal prose, and the wrapping parens are
      *    trimmed from the prose around them. Changes which clips are produced, so
      *    a cached v4 script would keep replaying the old output.
+     *  - v6: a whole-chapter citation is announced inline where it appears, and its
+     *    verses are still read only once, in the end-of-section flush. v4 removed
+     *    the inline announcement along with the inline verses, which left the prose
+     *    running past the reference with no cue at all. Changes which clips are
+     *    produced, so the cache key has to move again.
      */
-    const val BUILDER_VERSION = "v5"
+    const val BUILDER_VERSION = "v6"
 
     /** One speakable unit. [index] is its position in the final script. */
     data class Clip(
@@ -149,19 +154,27 @@ object ScriptBuilder {
 
                 val chapterKey = "${citation.path}/${citation.chapter}"
 
-                // A whole-chapter citation (no verse spec) is deferred to the end
-                // of the section. One Section is one h3 heading, so the scripture
-                // plays as a block just before the next heading rather than pulling
-                // the listener out of the lesson mid-sentence.
+                // A whole-chapter citation (no verse spec) DEFERS its verses to the
+                // end of the section - one Section is one h3 heading, so the
+                // scripture plays as a block just before the next heading rather
+                // than pulling the listener out of the lesson mid-sentence.
+                //
+                // But it is ANNOUNCED here, inline. Without that cue the prose runs
+                // straight past the reference with no indication that one exists, and
+                // the verses turn up later in a block the listener cannot connect to
+                // anything. The announcement is a signpost, not a duplicate: the
+                // verses are still only read once, in the flush.
+                //
+                // This is the one thing the pre-refactor code got right and v4 threw
+                // away with the rest of the duplicate. v4 removed BOTH the inline
+                // announcement and the inline verses; only the verses were the
+                // problem.
                 if (citation.verses == null) {
                     if (!playedChapters.contains(chapterKey)
                         && deferredCitations.none { "${it.path}/${it.chapter}" == chapterKey }
                     ) {
                         deferredCitations.add(citation)
-                        // No announcement here. The flush at the end of the section
-                        // announces each deferred chapter itself, so announcing here
-                        // too read every whole-chapter reference twice: once bare,
-                        // mid-prose, then again with its verses.
+                        add(announcementFor(citation), isScripture = true, citation = citation)
                     }
                     continue
                 }
@@ -183,11 +196,14 @@ object ScriptBuilder {
             addProse(body.substring(cursor))
 
             // Flush deferred whole-chapter citations at the end of this section.
+            //
+            // NO announcement here - the reference was already announced inline where
+            // it appeared, and announcing again would read every chapter twice. The
+            // verses are the only thing this block emits.
             if (deferredCitations.isNotEmpty()) {
                 add("Reading scripture referenced in this section.", isScripture = true)
                 for (citation in deferredCitations) {
                     val chapterKey = "${citation.path}/${citation.chapter}"
-                    add(announcementFor(citation), isScripture = true, citation = citation)
                     for (verse in fetchVerses(citation)) {
                         add(verse, isScripture = true, citation = citation)
                     }

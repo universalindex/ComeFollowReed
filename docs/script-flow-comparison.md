@@ -77,36 +77,32 @@ for each section:
 
 ## Bug 1: "reads the whole chapter then stops until the first whole-chapter reference"
 
-This is the **deferred whole-chapter branch**, and the two versions differ in
-exactly one way that matters.
+### The decision
 
-Pre-refactor announced a whole-chapter citation **inline** as well as in the
-flush. Current emits **nothing** inline for one:
+- A **verse** citation (`Isaiah 7:6-14`) is announced and read **inline**, then
+  the prose continues.
+- A **whole-chapter** citation (`Isaiah 7`, no verse spec) is announced inline as
+  a **cue**, but its verses are read in the **end-of-section block**.
 
-```kotlin
-if (citation.verses == null) {
-    if (...) { deferredCitations.add(citation) }
-    continue            // <- no add(announcement) here
-}
-```
+### Why it was broken, and why it was hard to see
 
-The comment justifies it ("announcing here too read every whole-chapter
-reference twice"), and that was true of the old code - but the old code's inline
-announcement was the *only* mid-prose signal that a reference existed. Removing
-it leaves the prose running straight past the reference with no indication, and
-the verses arriving later in a block at the end of the section.
+v4 removed the inline announcement for whole-chapter citations. The stated reason
+was real: the pre-refactor code announced inline AND in the flush, so every
+chapter was read twice.
 
-That matches the report: the lesson prose plays, then scripture appears as a
-block, and the listener gets no inline cue at the point of reference.
+But v4 removed **two** things at once - the inline announcement *and* the inline
+verses - and only the verses were the duplicate. Deleting the announcement too
+left the prose running straight past the reference with no indication that one
+existed, and the verses turning up later in a block the listener cannot connect
+to anything.
 
-**This is a design question, not a defect I can fix by inspection.** Two
-readings of "correct":
+That is the whole of bug 1. The fix is to put the announcement back without
+putting the verses back, which is why the flush block now emits **verses only**.
 
-- (a) announce inline, read verses inline (like verse-specific citations), or
-- (b) announce inline as a cue, but read the verses in the end-of-section block.
-
-The current code is neither. It is (b)'s placement with (a)'s announcement
-deleted.
+The trap is that "announced exactly once" is satisfied by either placement, so a
+test asserting only the count passes against both the broken and fixed builds.
+The test has to assert *where* the single announcement is: before the flush
+marker, not after it.
 
 ## Bug 2: parenthetical references without a leading quote are skipped
 
@@ -132,9 +128,11 @@ verses.
 Note the Introduction already passes `onlyAfterQuote = false`, which is the
 opposite of what was asked for there - the intro suppresses everything.
 
-**Requested change:** always read parenthetical citations except in the
-Introduction. That means the `keptParentheticals` skip should not apply outside
-the intro, and the intro keeps its current suppression.
+**Resolved:** parenthetical citations are now spliced and read everywhere except
+the Introduction. Removing the skip required cleaning the wrapping parens - the
+slice trims a trailing `(` before the citation and skips the matching `)` after
+it - otherwise the prose is cut at the paren and leaves `"... testified ("` as a
+clip. `findParentheticalSpans` is deleted; nothing referenced it.
 
 ## What is NOT the cause
 

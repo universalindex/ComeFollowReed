@@ -185,9 +185,10 @@ class ScriptBuilderTest {
         val flushAt = texts.indexOfFirst { it.startsWith("Reading scripture") }
         assertTrue("expected a flush block for a whole-chapter citation, got $texts", flushAt >= 0)
 
-        // The announcement belongs INSIDE the flush block, not before it. It used
-        // to be emitted both inline and in the flush, so every whole-chapter
-        // reference was read twice - once bare mid-prose, then again with verses.
+        // The chapter is announced ONCE, and that announcement is the inline cue -
+        // it sits in the prose where the reference appears, so the listener knows a
+        // scripture is coming. The flush block emits VERSES only; announcing there
+        // too is what made the pre-refactor build read every chapter twice.
         val announcements = texts.filter { it.contains("Read Isaiah") }
         assertEquals(
             "the chapter should be announced exactly once, got $announcements",
@@ -195,13 +196,18 @@ class ScriptBuilderTest {
             announcements.size,
         )
         assertTrue(
-            "the single announcement should be at or after the flush marker, got $texts",
-            texts.indexOfFirst { it.contains("Read Isaiah") } >= flushAt,
+            "the announcement should be the inline cue, before the flush, got $texts",
+            texts.indexOfFirst { it.contains("Read Isaiah") } < flushAt,
         )
 
         // The verse text must land in the flush block, after the marker.
         val verseAt = texts.indexOfFirst { it.contains("Blessed are the poor.") }
         assertTrue("verses should follow the flush marker", flushAt < verseAt)
+
+        // And the prose around the reference survives intact.
+        val prose = clips.filter { !it.isScripture }.map { it.text }
+        assertTrue("prose before the reference, got $prose", prose.any { it.contains("Consider") })
+        assertTrue("prose after the reference, got $prose", prose.any { it.contains("this week") })
     }
 
     @Test
