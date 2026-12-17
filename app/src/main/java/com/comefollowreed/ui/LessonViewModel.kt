@@ -615,6 +615,11 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         // Shares startJob with play() so a seek cannot race a play.
         startJob?.cancel()
         startJob = viewModelScope.launch(Dispatchers.IO) {
+            // Seed the clip list whichever controller ends up being used. A fresh
+            // one owns nothing until start() runs, and a reused one may be holding a
+            // script from before a rebuild - seekTo bounds-checks against this list,
+            // so a stale copy makes every seek fail or land on the wrong clip.
+            val currentClips = _clips.value
             val controller = activeController ?: run {
                 val fresh = createController() ?: run {
                     _error.value = "No text-to-speech engine available on this device."
@@ -628,6 +633,7 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
                 attachController(fresh)
                 fresh
             }
+            controller.setClips(currentClips)
 
             // The controller bounds-checks against ITS OWN clip list, which is not
             // always the same list _totalClips was read from - a controller built

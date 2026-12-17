@@ -98,6 +98,20 @@ class PlaybackController(
     private var clips: List<ScriptBuilder.Clip> = emptyList()
 
     /**
+     * Seed the clip list without starting playback.
+     *
+     * A controller built for a seek has nothing to play yet, and [seekTo]
+     * bounds-checks against [clips] - so before the first play() the list was
+     * empty, every seek returned false, and skip/seek did nothing until play had
+     * been pressed once. Seeding here lets a seek carry the script it is seeking
+     * within instead of relying on a controller that already owns one.
+     */
+    fun setClips(newClips: List<ScriptBuilder.Clip>) {
+        clips = newClips
+        _totalClips.value = newClips.size
+    }
+
+    /**
      * The clip at [index], or null if out of range.
      *
      * Lets observers resolve index -> clip from the same list the playback loop
