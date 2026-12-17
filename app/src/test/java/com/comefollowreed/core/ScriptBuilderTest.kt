@@ -205,22 +205,41 @@ class ScriptBuilderTest {
     }
 
     @Test
-    fun `a bare parenthetical reference stays intact in the prose`() {
-        // A parenthetical NOT preceded by a quote is kept as ordinary prose and is
-        // NOT spliced apart. Splitting at the citation inside it would leave
-        // "... testified (" and ") of these things." as two fragments.
+    fun `a bare parenthetical reference is spliced and its verses read`() {
+        // Changed behaviour on request: parenthetical references are now read
+        // everywhere except the Introduction, not left as literal prose. The old
+        // behaviour read "(Isaiah 7:14)" as spoken words, which is not what a
+        // listener wants.
         val clips = ScriptBuilder.build(
             lesson("Sunday" to "The prophets testified (Isaiah 7:14) of these things."),
         ) { listOf("Verse text.") }
 
-        val prose = clips.filter { !it.isScripture }.map { it.text }
+        val texts = clips.map { it.text }
+
         assertTrue(
-            "the sentence should survive as one intact clip, got $prose",
-            prose.any { it == "The prophets testified (Isaiah 7:14) of these things." },
+            "the reference should be announced, got $texts",
+            texts.any { it.contains("Read Isaiah chapter 7") },
         )
         assertTrue(
-            "no orphan fragment should remain, got $prose",
-            prose.none { it.trimEnd() == "The prophets testified (" || it.startsWith(")") },
+            "its verses should be read, got $texts",
+            texts.contains("Verse text."),
+        )
+
+        // The prose survives around it, and the wrapping parens are not read
+        // aloud. This is the part the old skip-it-entirely guard was protecting:
+        // splicing without cleaning leaves "The prophets testified (" behind.
+        val prose = clips.filter { !it.isScripture }.map { it.text }
+        assertTrue(
+            "no clip should end in a bare open paren, got $prose",
+            prose.none { it.trimEnd().endsWith("(") },
+        )
+        assertTrue(
+            "no clip should start with an orphan close paren, got $prose",
+            prose.none { it.trimStart().startsWith(")") },
+        )
+        assertTrue(
+            "the parenthetical text itself should not be read as prose, got $prose",
+            prose.none { it.contains("(Isaiah") },
         )
     }
 
@@ -337,10 +356,10 @@ class ScriptBuilderTest {
 
     @Test
     fun `a whole chapter cited in two sections is read in both`() {
-        // playedChapters persists across sections, so the second section's
-        // whole-chapter citation is dropped entirely - no announcement, no verses.
-        // That is the "citations are missing" symptom: the reference never reaches
-        // the script at all, so it is not merely deferred.
+        // Regression test. playedChapters used to span the whole lesson, so the
+        // second section's whole-chapter citation was dropped entirely - no
+        // announcement, no verses. The reference never reached the script, so it
+        // was not merely deferred, it was lost.
         //
         // Deduping is meant to stop the SAME section repeating a chapter, not to
         // stop a later section from citing it again. Each section is a separate

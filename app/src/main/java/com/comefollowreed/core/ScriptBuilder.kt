@@ -36,8 +36,12 @@ object ScriptBuilder {
      *  - v4: whole-chapter citations no longer announced inline. The deferral
      *    branch announced AND the end-of-section flush announced, so every
      *    whole-chapter reference was read twice.
+     *  - v5: parenthetical references outside the Introduction are spliced and
+     *    read instead of being left as literal prose, and the wrapping parens are
+     *    trimmed from the prose around them. Changes which clips are produced, so
+     *    a cached v4 script would keep replaying the old output.
      */
-    const val BUILDER_VERSION = "v4"
+    const val BUILDER_VERSION = "v5"
 
     /** One speakable unit. [index] is its position in the final script. */
     data class Clip(
@@ -124,20 +128,24 @@ object ScriptBuilder {
             // have unbalanced parens.
             val body = stripParentheticalCitations(section.bodyText)
 
-            // Parentheticals left in the prose are read as ordinary text. A
-            // citation inside one must not be spliced out, or the prose is cut at
-            // the paren and leaves "... testified (" and ") of ..." as fragments.
-            val keptParentheticals = findParentheticalSpans(body)
-
+            // Parenthetical citations are SPLICED like any other. They used to be
+            // left in the prose and skipped here, so "(Isaiah 7:14)" was read as
+            // literal words - "open parenthesis Isaiah seven" - instead of being
+            // announced with its verses. The Introduction is the exception, and it
+            // is handled above by stripping every parenthetical before this point.
             var cursor = 0
             for (citation in CitationParser.findCitations(body)) {
                 if (citation.startIndex < cursor || citation.endIndex <= citation.startIndex) continue
-                if (keptParentheticals.any { it.first <= citation.startIndex && citation.endIndex <= it.last }) {
-                    continue
-                }
 
-                addProse(body.substring(cursor, citation.startIndex))
-                cursor = citation.endIndex
+                // Drop the parens that wrapped this citation before slicing the
+                // prose. Without this the sentence is cut at the citation and the
+                // fragment ends in a bare "(": "The prophets testified (" followed
+                // by ") of these things.". That is what the skip-it-entirely guard
+                // was avoiding, and deleting the guard without this split the prose
+                // in a new way.
+                val proseEnd = stripTrailingOpenParen(body, citation.startIndex)
+                addProse(body.substring(cursor, proseEnd))
+                cursor = skipClosingParen(body, citation.endIndex)
 
                 val chapterKey = "${citation.path}/${citation.chapter}"
 
@@ -233,6 +241,34 @@ object ScriptBuilder {
         }
     }
 
+    /**
+     * Trims whitespace and a trailing "(" from the prose that precedes a spliced
+     * citation.
+     *
+     * "The prophets testified (Isaiah 7:14) of these things." - splicing at the
+     * citation would leave "The prophets testified (" as a clip. The bare paren is
+     * not something to read aloud.
+     */
+    private fun stripTrailingOpenParen(text: String, citationStart: Int): Int {
+        var end = citationStart
+        while (end > 0 && text[end - 1].isWhitespace()) end--
+        if (end > 0 && text[end - 1] == '(') end--
+        return end
+    }
+
+    /**
+     * Skips a ")" immediately after a spliced citation, so the prose that follows
+     * does not begin with the orphaned close of a parenthetical.
+     */
+    private fun skipClosingParen(text: String, citationEnd: Int): Int {
+        var i = citationEnd
+        while (i < text.length && text[i].isWhitespace()) i++
+        if (i < text.length && text[i] == ')') i++
+        // Also drop whitespace left behind before the next word.
+        while (i < text.length && text[i].isWhitespace()) i++
+        return i
+    }
+
     /** Returns the index of the first digit at or after [from], or -1. */
     private fun String.indexOfNextDigit(from: Int): Int {
         for (i in from until length) {
@@ -305,33 +341,6 @@ object ScriptBuilder {
             i++
         }
         return result.toString().replace(Regex("  +"), " ").trim()
-    }
-
-    /**
-     * Inclusive [start, end] spans of every balanced parenthetical group in [text].
-     * Used to avoid splicing a citation out of a parenthetical that was kept as
-     * prose, which would cut the sentence in half.
-     */
-    private fun findParentheticalSpans(text: String): List<IntRange> {
-        val spans = mutableListOf<IntRange>()
-        var i = 0
-        while (i < text.length) {
-            if (text[i] != '(') {
-                i++
-                continue
-            }
-            var depth = 1
-            var j = i + 1
-            while (j < text.length && depth > 0) {
-                if (text[j] == '(') depth++
-                if (text[j] == ')') depth--
-                j++
-            }
-            if (depth > 0) break // unbalanced; nothing further is well-formed
-            spans.add(i until j)
-            i = j
-        }
-        return spans
     }
 
     /**
