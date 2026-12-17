@@ -245,6 +245,10 @@ private fun AudioPanel(
     onRetry: () -> Unit,
     onClearAllAudio: () -> Unit,
 ) {
+    // Where the slider thumb is during a drag, or null when not dragging. Held
+    // here rather than seeking per frame - see the Slider below.
+    var dragIndex by remember { mutableStateOf<Int?>(null) }
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
         tonalElevation = 3.dp,
@@ -293,9 +297,22 @@ private fun AudioPanel(
                 IconButton(onClick = onSkipPrevious, enabled = clipCount > 0 && currentIndex > 0) {
                     Icon(Icons.Filled.SkipPrevious, contentDescription = "Previous clip")
                 }
+                // onValueChange fires on EVERY frame of a drag, and each one used to
+                // run a full seek: cancel the loop, build an AudioTrack, start playing.
+                // Dragging fired dozens of those, so the player restarted continuously
+                // and pause() could not stop it - it paused the track the PREVIOUS
+                // frame had made, while the newest frame's track kept playing.
+                //
+                // Track the drag locally and commit once on release. The thumb still
+                // follows the finger; only the seek is deferred.
                 Slider(
-                    value = if (clipCount > 0) currentIndex.toFloat() else 0f,
-                    onValueChange = { onSeekTo(it.toInt()) },
+                    value = if (clipCount > 0) (dragIndex ?: currentIndex).toFloat() else 0f,
+                    onValueChange = { dragIndex = it.toInt() },
+                    onValueChangeFinished = {
+                        val target = dragIndex
+                        dragIndex = null
+                        if (target != null) onSeekTo(target)
+                    },
                     valueRange = 0f..(clipCount - 1).coerceAtLeast(0).toFloat(),
                     modifier = Modifier.weight(1f),
                     enabled = clipCount > 0,
