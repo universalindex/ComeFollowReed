@@ -171,10 +171,15 @@ class PlaybackController(
         // The machine owns the generation bump and the RENDERING transition. It
         // returns the generation this call's loop must run under; there used to be
         // a second increment above this one whose value was never read.
-        val gen = machine.start(clips.size, startIndex)
+        //
+        // A seek from PAUSED stays paused: repositioning is not a request to play.
+        // The loop still runs so the clip is prepared and the UI shows the new
+        // position; it waits at the top of its iteration.
+        val keepPaused = machine.state == PlaybackMachine.State.PAUSED
+        val gen = machine.start(clips.size, startIndex, keepPaused)
         _totalClips.value = clips.size
         _currentIndex.value = machine.currentIndex
-        _state.value = State.RENDERING
+        _state.value = if (keepPaused) State.PAUSED else State.RENDERING
 
         playbackJob = scope.launch(Dispatchers.IO) {
             // Wait for the outgoing loop to let go of the mutex before contending

@@ -17,6 +17,31 @@ The software is provided as is with absolutely no warranty, if you use it and it
 - **Offline scripture cache**: Fetched verses are cached locally for offline use
 - **Side panel browser**: Built-in WebView for reading linked articles within the lesson
 
+## First run: expect a long silence
+
+On a cold start the app builds the whole audio script before it can play a single
+clip: it fetches the lesson, parses it, then fetches **every scripture chapter the
+lesson cites** from churchofjesuschrist.org and reads the verses out of them. On a
+first run that is a dozen or more network round trips, and the player sits quiet
+and empty for the whole of it.
+
+The spinner and the "Building script..." status line are live during this, so the
+app is not hung - it is fetching. It only happens once per week per builder
+version; after that the script is cached and playback starts immediately.
+
+**Recommended: press "Prepare All Audio" before you want to listen.** It
+pre-synthesizes every clip for the selected voice into a foreground service, so
+the first play starts at once and the whole lesson then works offline. Prepare
+All is the slow part; doing it deliberately beats discovering it on play.
+
+Two things that also matter on a first run:
+
+- The TTS engine has to be created before anything can be spoken, and on some
+  devices that downloads a voice. That is part of the same silent gap.
+- A scripture fetch that fails **fails the build** rather than silently skipping
+  the verse, so a bad connection produces an error instead of a lesson that reads
+  less than it should. Retry once the connection is back.
+
 ## Architecture
 
 ```

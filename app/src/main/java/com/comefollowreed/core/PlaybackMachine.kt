@@ -63,11 +63,25 @@ class PlaybackMachine {
      *
      * Returns the generation the caller should run under.
      */
-    fun start(total: Int, startIndex: Int): Int {
+    fun start(total: Int, startIndex: Int): Int = start(total, startIndex, paused = false)
+
+    /**
+     * Begin a new loop, optionally already paused.
+     *
+     * [paused] exists for the seek case. Repositioning the slider while the
+     * lesson is paused should not start reading - the user is choosing a place,
+     * not asking to play. Without this the state was set to RENDERING
+     * unconditionally and every seek resumed playback.
+     *
+     * The loop still runs, so the clip is prepared and the UI shows the new
+     * position; it waits at the top of its iteration because
+     * [shouldWaitForResume] is true for PAUSED.
+     */
+    fun start(total: Int, startIndex: Int, paused: Boolean): Int {
         totalClips = total
         currentIndex = startIndex.coerceIn(0, if (total == 0) 0 else total - 1)
         generation++
-        state = State.RENDERING
+        state = if (paused) State.PAUSED else State.RENDERING
         return generation
     }
 
