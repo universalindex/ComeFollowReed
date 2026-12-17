@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -426,17 +427,34 @@ class ScriptBuilderTest {
     }
 
     @Test
-    fun `an unfetchable citation still gets its announcement`() {
-        // Offline or bad parse: the listener must still learn a reference was
-        // skipped, so the announcement clip survives with no verse text.
-        val clips = ScriptBuilder.build(
-            lesson("Sunday" to "Consider Isaiah 7:11-14 closely."),
-        ) { emptyList() }
+    fun `an unfetchable citation fails the build`() {
+        // Changed behaviour. This used to emit an announcement with no verses, so
+        // the listener heard "Read Isaiah chapter 7, verses 11 through 14" and then
+        // nothing - a reference announced and never read. A script that reads less
+        // than it should, without saying so, is worse than one that refuses to
+        // build. The caller retries the fetch before this is reached; getting here
+        // means the scripture genuinely could not be retrieved.
+        val error = assertThrows(ScriptBuilder.ScriptureBuildException::class.java) {
+            ScriptBuilder.build(
+                lesson("Sunday" to "Consider Isaiah 7:11-14 closely."),
+            ) { emptyList() }
+        }
 
         assertTrue(
-            "expected an announcement even with no verses, got ${clips.map { it.text }}",
-            clips.any { it.isScripture && it.text.contains("Read") },
+            "the error should name the reference, got '${error.message}'",
+            error.message!!.contains("Isaiah 7:11-14"),
         )
+    }
+
+    @Test
+    fun `an unfetchable whole chapter fails the build`() {
+        // Same rule for the deferred path: the inline cue must not promise a
+        // chapter that the flush then fails to deliver.
+        assertThrows(ScriptBuilder.ScriptureBuildException::class.java) {
+            ScriptBuilder.build(
+                lesson("Sunday" to "Consider Isaiah 4 this week."),
+            ) { emptyList() }
+        }
     }
 
     @Test

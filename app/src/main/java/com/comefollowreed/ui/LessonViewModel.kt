@@ -404,6 +404,23 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         // every control being dead at once.
         startJob?.cancel()
         startJob = viewModelScope.launch(Dispatchers.IO) {
+            // Refuse to start on a clip list that is not the finished build.
+            //
+            // prepare() and play() are independent coroutines and nothing made play
+            // wait for prepare, so tapping play on a cold start read _clips.value
+            // while it was still empty or half-published and started a controller on
+            // that. prepare() then finished and published the real script, and the
+            // lesson played twice: once on the partial list, then again on the full
+            // one. That is the double-read.
+            //
+            // Checking here rather than disabling the button covers every caller,
+            // including seekTo and the notification.
+            val clips = _clips.value
+            if (clips.isEmpty()) {
+                _error.value = "The lesson is still loading. Try play again in a moment."
+                return@launch
+            }
+
             val controller = createController() ?: run {
                 _error.value = "No text-to-speech engine available on this device."
                 return@launch
@@ -431,7 +448,10 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
             activeController = null
             attachController(controller)
             controller.start(
-                clips = _clips.value,
+                // The list captured above, not a fresh _clips.value read. Re-reading
+                // here could pick up a script published while createController was
+                // blocking, which is the same race the capture was meant to close.
+                clips = clips,
                 startIndex = savedResumeIndex(),
                 synthesize = { text -> synthesizeClip(text) },
                 scope = viewModelScope,
@@ -876,21 +896,67 @@ class LessonViewModel(app: Application) : AndroidViewModel(app) {
         return engine.synthesize(text, sid = _voiceSid.value)
     }
 
+    /**
+     * Verse text for the given citation, retrying the network fetch.
+     *
+     * A transient failure used to return an empty list, which the builder turned
+     * into an announced reference with no verses - the lesson appeared to play
+     * twice, once with announcements and once with text. Now the fetch is
+     * retried and a genuine failure throws, so the build fails loudly instead of
+     * publishing a script that reads less than it should.
+     *
+     * The retry matters because this runs once per citation while building a
+     * whole lesson: one dropped request should not cost the user the build.
+     */
+    private companion object {
+        /**
+         * How many times to try fetching one chapter page.
+         *
+         * One retry is enough for the transient case this exists for - a dropped
+         * request while building a lesson that fetches several chapters in a row.
+         * More attempts turn a dead connection into a long hang during build.
+         */
+        private const val FETCH_ATTEMPTS = 2
+
+        /** Backoff before the retry, scaled by attempt number. */
+        private const val FETCH_RETRY_DELAY_MS = 500L
+    }
+
     private fun fetchVerses(citation: Citation, cache: ChapterCache): List<String> {
         // The version is part of the identity of the text, so it must be part of
         // the cache key: JS-M and the JS Translation share a path and would
         // otherwise serve each other's verses.
         val cacheKey = "${citation.path}-${citation.chapter}${citation.version?.let { "-$it" } ?: ""}"
-        val cached = cache.get(cacheKey, 0)
-        val document = if (cached != null) {
-            Jsoup.parse(cached)
-        } else {
+
+        var document: org.jsoup.nodes.Document? = cache.get(cacheKey, 0)?.let { Jsoup.parse(it) }
+        var lastError: String? = null
+        if (document == null) {
             val url = ScriptureRepository.chapterUrl(citation)
-            val html = fetchUrl(url) ?: return emptyList()
-            cache.put(cacheKey, 0, html)
-            Jsoup.parse(html)
+            for (attempt in 1..FETCH_ATTEMPTS) {
+                val html = fetchUrl(url)
+                if (html != null) {
+                    cache.put(cacheKey, 0, html)
+                    document = Jsoup.parse(html)
+                    break
+                }
+                lastError = "attempt $attempt of $FETCH_ATTEMPTS failed"
+                if (attempt < FETCH_ATTEMPTS) Thread.sleep(FETCH_RETRY_DELAY_MS * attempt)
+            }
         }
-        return ScriptureRepository.expandCitation(citation) { _, _ -> document }
+
+        val doc = document ?: throw ScriptBuilder.ScriptureBuildException(
+            "Could not load ${citation.fullReference}: $lastError",
+        )
+
+        val verses = ScriptureRepository.expandCitation(citation) { _, _ -> doc }
+        if (verses.isEmpty()) {
+            // The page loaded but named no matching verses. That is a parse or
+            // reference problem, not a network one, and retrying will not fix it.
+            throw ScriptBuilder.ScriptureBuildException(
+                "${citation.fullReference} loaded but contained no matching verses.",
+            )
+        }
+        return verses
     }
 
     private fun fetchUrl(urlStr: String): String? = runCatching {

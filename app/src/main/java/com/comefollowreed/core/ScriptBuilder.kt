@@ -12,13 +12,24 @@ package com.comefollowreed.core
  *    its section - one Section is one h3 heading - and announced once, in the
  *    flush. Reading a whole chapter mid-sentence pulls the listener out of the
  *    lesson.
- *  - A citation whose verses could not be fetched (offline, bad parse) still
- *    gets its announcement clip so the listener knows a reference was skipped.
+ *  - A citation whose verses cannot be fetched FAILS THE BUILD. It is not
+ *    announced-then-skipped, and it is not silently dropped: a lesson that reads
+ *    less than it should, without saying so, is worse than one that refuses to
+ *    build. [fetchVerses] is retried by the caller before this is reached, so
+ *    reaching the throw means the scripture genuinely could not be retrieved.
  *
  * The builder is pure: verse text arrives via the injected fetchVerses lambda,
  * so unit tests run against fixtures with no network.
  */
 object ScriptBuilder {
+
+    /**
+     * A scripture reference in the lesson could not be read.
+     *
+     * Thrown rather than logged-and-skipped so the caller can show a build
+     * failure and refuse to publish a half-built script.
+     */
+    class ScriptureBuildException(message: String) : Exception(message)
 
     /**
      * Identifies this builder's OUTPUT RULES. Bump it whenever [build] changes
@@ -45,8 +56,12 @@ object ScriptBuilder {
      *    the inline announcement along with the inline verses, which left the prose
      *    running past the reference with no cue at all. Changes which clips are
      *    produced, so the cache key has to move again.
+     *  - v7: a citation whose verses cannot be fetched fails the build instead of
+     *    being announced with nothing after it. Also, a whole chapter's verses are
+     *    fetched when the citation is seen rather than at the flush, so the inline
+     *    cue and the verses cannot disagree. Changes which clips are produced.
      */
-    const val BUILDER_VERSION = "v6"
+    const val BUILDER_VERSION = "v7"
 
     /** One speakable unit. [index] is its position in the final script. */
     data class Clip(
@@ -124,8 +139,11 @@ object ScriptBuilder {
                 continue
             }
 
-            // Whole-chapter citations held back until the end of the section.
-            val deferredCitations = mutableListOf<Citation>()
+            // Whole-chapter citations held back until the end of the section, each
+            // paired with the verses already fetched for it. Carrying the verses here
+            // rather than a bare Citation means the flush cannot fail independently
+            // of the inline announcement.
+            val deferredCitations = mutableListOf<Pair<Citation, List<String>>>()
 
             // Strip quote-attached parentheticals BEFORE parsing, then parse the
             // cleaned text so citation indices line up with what is sliced.
@@ -171,9 +189,22 @@ object ScriptBuilder {
                 // problem.
                 if (citation.verses == null) {
                     if (!playedChapters.contains(chapterKey)
-                        && deferredCitations.none { "${it.path}/${it.chapter}" == chapterKey }
+                        && deferredCitations.none { "${it.first.path}/${it.first.chapter}" == chapterKey }
                     ) {
-                        deferredCitations.add(citation)
+                        // Fetch NOW rather than at the flush. The announcement goes
+                        // out inline but the verses play at the end of the section, so
+                        // deferring the fetch meant a second, independent network call
+                        // whose failure would leave the cue promising a chapter that
+                        // never arrived. Fetching once here keeps the cue and the
+                        // verses tied to the same outcome.
+                        val chapterVerses = fetchVerses(citation)
+                        if (chapterVerses.isEmpty()) {
+                            throw ScriptureBuildException(
+                                "Could not fetch ${citation.fullReference}. " +
+                                    "Check the connection and build again.",
+                            )
+                        }
+                        deferredCitations.add(citation to chapterVerses)
                         add(announcementFor(citation), isScripture = true, citation = citation)
                     }
                     continue
@@ -188,8 +219,23 @@ object ScriptBuilder {
                 // Citation.verses), so "Isaiah 7:11" and "Isaiah 7:12" are different
                 // verses and both must be read. playedChapters guards whole-chapter
                 // reads, which do repeat - see the branch above.
+                //
+                // A failed fetch is a BUILD FAILURE, not a silent skip. Announcing
+                // unconditionally meant a failed fetch produced "Read Isaiah chapter
+                // 7, verses 6 through 14" followed by NOTHING, and deferring the
+                // announcement meant the opposite - prose that ran past a reference
+                // with no cue. Both are wrong, and both hid the real problem: the
+                // scripture was not there. Throwing surfaces it as a build error the
+                // user can act on instead of a lesson that quietly reads less.
+                val verses = fetchVerses(citation)
+                if (verses.isEmpty()) {
+                    throw ScriptureBuildException(
+                        "Could not fetch ${citation.fullReference}. " +
+                            "Check the connection and build again.",
+                    )
+                }
                 add(announcementFor(citation), isScripture = true, citation = citation)
-                for (verse in fetchVerses(citation)) {
+                for (verse in verses) {
                     add(verse, isScripture = true, citation = citation)
                 }
             }
@@ -202,12 +248,13 @@ object ScriptBuilder {
             // verses are the only thing this block emits.
             if (deferredCitations.isNotEmpty()) {
                 add("Reading scripture referenced in this section.", isScripture = true)
-                for (citation in deferredCitations) {
-                    val chapterKey = "${citation.path}/${citation.chapter}"
-                    for (verse in fetchVerses(citation)) {
+                for (deferred in deferredCitations) {
+                    val citation = deferred.first
+                    val verses = deferred.second
+                    for (verse in verses) {
                         add(verse, isScripture = true, citation = citation)
                     }
-                    playedChapters.add(chapterKey)
+                    playedChapters.add("${citation.path}/${citation.chapter}")
                 }
             }
         }
