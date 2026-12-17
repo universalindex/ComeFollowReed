@@ -43,6 +43,18 @@ object LessonExtractor {
         val sections = mutableListOf<Section>()
         var currentGroup: String? = null
 
+        // Elements the header walk below will claim as sections. The intro pass
+        // must not touch these, or the same prose is emitted twice.
+        val claimedBySection = mutableSetOf<Element>()
+        for (header in document.select("header")) {
+            if (header.selectFirst("h3") == null) continue
+            header.parent()?.let { parent ->
+                parent.children().forEach { child ->
+                    if (child.tagName() != "header") claimedBySection.add(child)
+                }
+            }
+        }
+
         // Capture any body text that appears BEFORE the first <h3> section header.
         // On Come Follow Me pages, the introductory paragraph sits in a
         // <div class="body-block"> right after the <header>, before any <section>.
@@ -57,6 +69,12 @@ object LessonExtractor {
             val bodyBlocks = mainContent.select("div.body-block")
             for (block in bodyBlocks) {
                 if (block.contains(firstH3)) break
+                // Skip anything the header walk will claim. The intro used to take
+                // every body-block before the first <h3>, and the header walk then
+                // took the same blocks again via header.parent() - so the opening
+                // prose was emitted twice: once bare as "Introduction", once with
+                // its citations spliced. That is the doubled lesson.
+                if (block in claimedBySection) continue
                 // Get text from each <p> inside the body-block.
                 val paragraphs = block.select("p")
                 for (p in paragraphs) {
@@ -85,6 +103,9 @@ object LessonExtractor {
                     if (p.hasClass("reference") || p.hasClass("short-reference")
                         || p.hasClass("title-number")
                     ) continue
+                    // Same guard as the body-block pass: never claim a paragraph
+                    // that belongs to a section.
+                    if (claimedBySection.any { it.contains(p) }) continue
                     val text = p.text().trim()
                     if (text.length > 40) {
                         introParts.add(text)

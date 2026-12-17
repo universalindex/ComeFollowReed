@@ -443,13 +443,22 @@ object ScriptBuilder {
             sb.append(c)
             if (c == '.' || c == '!' || c == '?') {
                 // Look ahead: sentence ends at punctuation followed by whitespace
-                // or end-of-string, but NOT in abbreviations like "v." or decimals.
+                // or end-of-string, but NOT in abbreviations or initials.
                 val next = text.getOrNull(i + 1)
-                if (next == null || next.isWhitespace()) {
+                if (next == null || next.isWhitespace() && !endsAbbreviation(text, i)) {
                     val sentence = sb.toString().trim()
                     if (sentence.isNotEmpty()) sentences.add(sentence)
                     sb.clear()
                 }
+            } else if (c == '\n' || c == '\r') {
+                // A newline also ends a clip. LessonExtractor joins bullet items
+                // and list entries with "\n", and without this the whole list
+                // became ONE clip containing literal newlines - which TTS reads as
+                // a run-on and which made a bulleted list indistinguishable from
+                // prose. Splitting here keeps each bullet its own clip.
+                val sentence = sb.toString().trim()
+                if (sentence.isNotEmpty()) sentences.add(sentence)
+                sb.clear()
             }
             i++
         }
@@ -457,4 +466,41 @@ object ScriptBuilder {
         if (tail.isNotEmpty()) sentences.add(tail)
         return sentences
     }
+
+    /**
+     * True when the '.' at [dot] does NOT end a sentence.
+     *
+     * Two cases, both of which occur in Come Follow Me prose and both of which
+     * used to split a name in half:
+     *
+     *  - An initial: "Elder Neil L. Andersen's message" became the clips
+     *    "For more help, you could search Elder Neil L." and "Andersen's message".
+     *    A single letter before the dot is an initial, not a full stop.
+     *  - A known abbreviation: "v.", "vs.", "No.", "etc.", "pp.", "Jan.",
+     *    "Nov.", "vs" and friends. "(Liahona, Nov." + "2023, 32-35)" was one of
+     *    these.
+     *
+     * Deliberately conservative: a false negative (missing a real sentence end)
+     * only produces a slightly long clip, which TTS handles fine. A false
+     * positive splits a name and reads it as two sentences.
+     */
+    private fun endsAbbreviation(text: String, dot: Int): Boolean {
+        // Initial: preceded by whitespace and a single letter.
+        if (dot >= 1 && text[dot - 1].isLetter() && dot >= 2 && text[dot - 2].isWhitespace()) {
+            return true
+        }
+        // Abbreviation: collect the token immediately before the dot.
+        var start = dot
+        while (start > 0 && text[start - 1].isLetter()) start--
+        if (start == dot) return false
+        val word = text.substring(start, dot)
+        return word.lowercase(java.util.Locale.ROOT) in ABBREVIATIONS
+    }
+
+    private val ABBREVIATIONS = setOf(
+        "v", "vs", "vv", "pp", "p", "no", "nos", "etc", "al",
+        "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+        "mr", "mrs", "ms", "dr", "jr", "sr", "st", "prof",
+        "gen", "ex", "vsr", "sec", "art", "col",
+    )
 }

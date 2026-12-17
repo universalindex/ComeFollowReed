@@ -97,20 +97,16 @@ class ScriptBuilderTest {
     /**
      * Documents a real gap rather than asserting the intended behavior.
      *
-     * The comment above splitSentences claims it does not break "in
-     * abbreviations like 'v.' or decimals", but the implementation only checks
-     * that a period is followed by whitespace or end-of-string. "v. 7:11" has a
-     * space after the period, so it splits.
-     *
-     * The decimal case passes only incidentally (no space after "."). Left as a
-     * characterization test: changing this would alter how scripture references
-     * are spoken, which needs a listening check, not a green test.
+     * Was a characterization test recording that splitSentences DID break after
+     * an abbreviation, contradicting its own comment. Fixed now: "v." is in the
+     * abbreviation set, so the reference stays in one clip. The decimal case
+     * passes because no space follows the period.
      */
     @Test
-    fun `splitSentences currently breaks after an abbreviation period`() {
+    fun `splitSentences does not break after an abbreviation period`() {
         val out = ScriptBuilder.splitSentences("See Isaiah v. 7:11 for details.")
-        assertEquals(2, out.size)
-        assertTrue(out[0].endsWith("v."))
+        assertEquals(1, out.size)
+        assertTrue(out[0].contains("v. 7:11"))
     }
 
     @Test
@@ -443,6 +439,67 @@ class ScriptBuilderTest {
         assertTrue(
             "the error should name the reference, got '${error.message}'",
             error.message!!.contains("Isaiah 7:11-14"),
+        )
+    }
+
+    @Test
+    fun `an initial does not split a name into two clips`() {
+        // Real defect from the Malachi lesson: "Elder Neil L. Andersen's message"
+        // was split at the initial into "... search Elder Neil L." and
+        // "Andersen's message ...", reading a name as two sentences.
+        val clips = ScriptBuilder.build(
+            lesson("Sunday" to "For more help, you could search Elder Neil L. Andersen's message."),
+        ) { emptyList() }
+
+        val prose = clips.filter { !it.isScripture }.map { it.text }
+        assertTrue(
+            "the name must stay in one clip, got $prose",
+            prose.none { it.trimEnd().endsWith("Neil L.") },
+        )
+        assertTrue(
+            "Andersen must not start a clip of its own, got $prose",
+            prose.none { it.startsWith("Andersen") },
+        )
+    }
+
+    @Test
+    fun `a month abbreviation does not split a citation`() {
+        // "(Liahona, Nov. 2023, 32-35)" was split into "... Nov." and
+        // "2023, 32-35), looking for ...".
+        val clips = ScriptBuilder.build(
+            lesson("Sunday" to "See the message (Liahona, Nov. 2023, 32-35) for more."),
+        ) { emptyList() }
+
+        val prose = clips.filter { !it.isScripture }.map { it.text }
+        assertTrue(
+            "the date must not split after Nov., got $prose",
+            prose.none { it.trimEnd().endsWith("Nov.") },
+        )
+    }
+
+    @Test
+    fun `a newline ends a clip rather than being read as part of one`() {
+        // LessonExtractor joins bullets with "\n". Without splitting on it the
+        // whole list became a single clip with literal newlines in it.
+        val clips = ScriptBuilder.build(
+            lesson("Sunday" to "First point.\nSecond point.\nThird point."),
+        ) { emptyList() }
+
+        // 3 bullets plus the title and the "Sunday" heading, which the builder
+        // emits as clips of their own.
+        val prose = clips.filter { !it.isScripture }.map { it.text }
+        assertEquals(
+            "each bullet should be its own clip, got $prose",
+            5,
+            prose.size,
+        )
+        assertTrue(
+            "no clip may contain a newline, got $prose",
+            prose.none { it.contains('\n') || it.contains("\\n") },
+        )
+        assertTrue(
+            "all three bullets should be present, got $prose",
+            prose.containsAll(listOf("First point.", "Second point.", "Third point.")),
         )
     }
 
